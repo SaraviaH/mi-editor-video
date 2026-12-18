@@ -1,0 +1,167 @@
+import {
+  CloudJobStatus,
+  ConnectionSettings,
+  MediaAsset,
+  TimelineProjectPayload,
+} from "../types/editor";
+
+const STORAGE_KEY = "mi_editor_connection_v1";
+
+export function loadConnectionSettings(): ConnectionSettings {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<ConnectionSettings>;
+      return {
+        apiUrl: (parsed.apiUrl || import.meta.env.VITE_API_URL || "").replace(/\/+$/, ""),
+        appSecret: parsed.appSecret || "",
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {
+    apiUrl: (import.meta.env.VITE_API_URL || "").replace(/\/+$/, ""),
+    appSecret: "",
+  };
+}
+
+export function saveConnectionSettings(settings: ConnectionSettings): void {
+  const clean: ConnectionSettings = {
+    apiUrl: settings.apiUrl.trim().replace(/\/+$/, ""),
+    appSecret: settings.appSecret.trim(),
+  };
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(clean));
+}
+
+function buildHeaders(settings: ConnectionSettings): HeadersInit {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (settings.appSecret) {
+    headers["X-App-Secret"] = settings.appSecret;
+  }
+  return headers;
+}
+
+export function buildProxyStreamUrl(
+  settings: ConnectionSettings,
+  proxyId: string
+): string {
+  const base = settings.apiUrl.replace(/\/+$/, "");
+  const tokenParam = settings.appSecret
+    ? `?token=${encodeURIComponent(settings.appSecret)}`
+    : "";
+  return `${base}/api/proxy-stream/${encodeURIComponent(proxyId)}${tokenParam}`;
+}
+
+async function apiFetch<T>(
+  settings: ConnectionSettings,
+  path: string,
+  init?: RequestInit
+): Promise<T> {
+  if (!settings.apiUrl) {
+    throw new Error("Configura primero la URL de tu servidor Modal en Ajustes.");
+  }
+  const res = await fetch(`${settings.apiUrl}${path}`, {
+    ...init,
+    headers: {
+      ...buildHeaders(settings),
+      ...(init?.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    let detail = `Error HTTP ${res.status}`;
+    try {
+      const errJson = (await res.json()) as { detail?: string };
+      if (errJson.detail) detail = errJson.detail;
+    } catch {
+      // keep status text
+    }
+    throw new Error(detail);
+  }
+  return (await res.json()) as T;
+}
+
+export async function testConnection(settings: ConnectionSettings): Promise<boolean> {
+  const res = await apiFetch<{ ok: boolean }>(settings, "/api/health");
+  return Boolean(res.ok);
+}
+
+export async function fetchDriveFiles(
+  settings: ConnectionSettings
+): Promise<MediaAsset[]> {
+  interface DriveApiResponse {
+    files: Array<{
+      id: string;
+      name: string;
+      mimeType: string;
+      size: number;
+      hasProxy: boolean;
+      proxyId?: string | null;
+      duration?: number | null;
+      width?: number | null;
+      height?: number | null;
+    }>;
+  }
+  const data = await apiFetch<DriveApiResponse>(settings, "/api/drive/files");
+  return data.files.map((f) => ({
+    id: f.id,
+    name: f.name,
+    origin: "drive",
+    mimeType: f.mimeType,
+    size: f.size,
+    hasProxy: f.hasProxy,
+    proxyId: f.proxyId ?? null,
+    previewUrl: f.proxyId ? buildProxyStreamUrl(settings, f.proxyId) : undefined,
+    duration: f.duration ?? 10,
+    width: f.width ?? undefined,
+    height: f.height ?? undefined,
+  }));
+}
+
+export async function requestProxyGeneration(
+  settings: ConnectionSettings,
+  sourceId: string,
+  sourceName: string
+): Promise<string> {
+  const res = await apiFetch<{ jobId: string }>(settings, "/api/proxy", {
+    method: "POST",
+    body: JSON.stringify({ sourceId, sourceName }),
+  });
+  return res.jobId;
+}
+
+export async function requestCloudRender(
+  settings: ConnectionSettings,
+  timeline: TimelineProjectPayload
+): Promise<string> {
+  const res = await apiFetch<{ jobId: string }>(settings, "/api/render", {
+    method: "POST",
+    body: JSON.stringify(timeline),
+  });
+  return res.jobId;
+}
+
+export async function fetchJobStatus(
+  settings: ConnectionSettings,
+  jobId: string
+): Promise<CloudJobStatus> {
+  return apiFetch<CloudJobStatus>(settings, `/api/jobs/${encodeURIComponent(jobId)}`);
+}
+
+export async function saveProjectToDrive(
+  settings: ConnectionSettings,
+  name: string,
+  timeline: TimelineProjectPayload
+): Promise<{ id: string; name: string }> {
+  const res = await apiFetch<{ saved: { id: string; name: string } }>(
+    settings,
+    "/api/projects",
+    {
+      method: "POST",
+      body: JSON.stringify({ name, timeline }),
+    }
+  );
+  return res.saved;
+}

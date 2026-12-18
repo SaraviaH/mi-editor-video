@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+frontend/.env
+frontend/.env.local
+backend/.env
+client_secret*.json
+token.json
+
+# Netlify local link state
+.netlify/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+*.log
