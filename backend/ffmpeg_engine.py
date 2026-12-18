@@ -1,24 +1,32 @@
-"""Motor FFmpeg avanzado con aceleración GPU NVIDIA (h264_nvenc) y respaldo CPU.
+"""Motor FFmpeg Pro con aceleración GPU NVIDIA (h264_nvenc) y respaldo CPU.
 
 Soporta:
-- Recorte de video (crop %), transformación (zoom, pan X/Y, rotación 90/180/270, flip H/V, fit/cover)
-- Color pro y efectos (brillo, contraste, saturación, matiz/hue, blur, viñeta, opacidad, presets/LUTs)
-- Reversa (reverse/areverse), velocidad 0.25x..4x y transiciones (fade in/out)
-- Pistas independientes de audio (música, voz, audio extraído de video) con volumen, fades y mezcla amix
-- Pista de imágenes/logos/stickers (overlay con posición X/Y, escala y opacidad)
-- Capas de texto avanzadas (fuente, color, fondo, posición libre)
+- Pista V1 con recorte (crop), transformación, keyframes (zoom/pan animado), color pro,
+  efectos, reversa, transiciones y mejora de voz (afftdn + acompressor + loudnorm)
+- Pista V2 (B-Roll / Picture-in-Picture) con posición X/Y, tamaño, opacidad y Chroma Key
+- Pistas independientes de audio (A1/A2) con volumen, fades, mejora de voz y mezcla amix
+- Pista de imágenes/logos (I1) y capas de texto avanzadas (T1)
+- Detección automática de silencios (silencedetect) para Auto-Jumpcut
+- Exportación configurable: 720p/1080p, 30/60fps o Solo Audio MP3 (320k)
 """
 
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from typing import Any, Callable
 
-ASPECT_DIMENSIONS: dict[str, tuple[int, int]] = {
+ASPECT_DIMENSIONS_1080: dict[str, tuple[int, int]] = {
     "16:9": (1920, 1080),
     "9:16": (1080, 1920),
     "1:1": (1080, 1080),
+}
+
+ASPECT_DIMENSIONS_720: dict[str, tuple[int, int]] = {
+    "16:9": (1280, 720),
+    "9:16": (720, 1280),
+    "1:1": (720, 720),
 }
 
 FONT_MAP: dict[str, str] = {
@@ -26,6 +34,12 @@ FONT_MAP: dict[str, str] = {
     "serif": "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
     "mono": "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
 }
+
+VOICE_ENHANCE_FILTER = (
+    "highpass=f=85,afftdn=nf=-25,"
+    "acompressor=threshold=-18dB:ratio=3:attack=10:release=120,"
+    "loudnorm=I=-16:TP=-1.5:LRA=11"
+)
 
 
 def probe_media(path: str) -> dict[str, Any]:
@@ -52,6 +66,78 @@ def probe_media(path: str) -> dict[str, Any]:
         "has_video": v_stream is not None,
         "has_audio": a_stream is not None,
     }
+
+
+def detect_speech_segments(
+    input_path: str,
+    start_sec: float = 0.0,
+    end_sec: float | None = None,
+    noise_db: float = -32.0,
+    min_silence_dur: float = 0.45,
+    padding: float = 0.08,
+) -> list[dict[str, float]]:
+    """Usa FFmpeg silencedetect y devuelve los segmentos HABLADOS (sin silencios)."""
+    meta = probe_media(input_path)
+    clip_start = max(0.0, start_sec)
+    clip_end = min(meta["duration"], end_sec) if end_sec else meta["duration"]
+    if clip_end <= clip_start:
+        return []
+
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-ss",
+        f"{clip_start:.3f}",
+        "-to",
+        f"{clip_end:.3f}",
+        "-i",
+        input_path,
+        "-af",
+        f"silencedetect=noise={noise_db}dB:d={min_silence_dur}",
+        "-f",
+        "null",
+        "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    stderr = res.stderr
+
+    silences: list[tuple[float, float]] = []
+    cur_start: float | None = None
+    for line in stderr.splitlines():
+        m_start = re.search(r"silence_start:\s*([0-9.]+)", line)
+        if m_start:
+            cur_start = float(m_start.group(1))
+        m_end = re.search(r"silence_end:\s*([0-9.]+)", line)
+        if m_end and cur_start is not None:
+            silences.append((cur_start, float(m_end.group(1))))
+            cur_start = None
+    if cur_start is not None:
+        silences.append((cur_start, clip_end - clip_start))
+
+    rel_dur = clip_end - clip_start
+    speech: list[dict[str, float]] = []
+    cursor = 0.0
+    for s_start, s_end in silences:
+        seg_s = max(0.0, cursor - padding)
+        seg_e = min(rel_dur, s_start + padding)
+        if seg_e - seg_s >= 0.2:
+            speech.append(
+                {
+                    "start": round(clip_start + seg_s, 3),
+                    "end": round(clip_start + seg_e, 3),
+                }
+            )
+        cursor = max(cursor, s_end)
+
+    if rel_dur - cursor >= 0.2:
+        speech.append(
+            {
+                "start": round(clip_start + max(0.0, cursor - padding), 3),
+                "end": round(clip_end, 3),
+            }
+        )
+
+    return speech
 
 
 def _supports_nvenc() -> bool:
@@ -200,9 +286,10 @@ def _build_video_filters(
     elif rotation == 270:
         filters.append("transpose=2")
 
-    # 3. Escala, Encuadre (fit / cover) y Zoom/Pan
+    # 3. Encuadre + Zoom/Pan (o Keyframe animado Ken Burns)
     fit_mode = str(clip.get("fitMode", "contain"))
     scale_factor = max(0.5, min(3.0, float(clip.get("scale", 1.0))))
+    zoom_end = max(0.5, min(3.0, float(clip.get("zoomEnd", scale_factor))))
     pos_x = max(-50.0, min(50.0, float(clip.get("posX", 0.0)))) / 100.0
     pos_y = max(-50.0, min(50.0, float(clip.get("posY", 0.0)))) / 100.0
 
@@ -217,7 +304,19 @@ def _build_video_filters(
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
         )
 
-    if abs(scale_factor - 1.0) > 0.01 or abs(pos_x) > 0.005 or abs(pos_y) > 0.005:
+    has_keyframe_zoom = abs(zoom_end - scale_factor) > 0.02
+    if has_keyframe_zoom:
+        # Animación Ken Burns fluida con zoompan aproximado por tiempo
+        z0 = max(1.0, scale_factor)
+        z1 = max(1.0, zoom_end)
+        frames = max(2, int(round(clip_dur * fps)))
+        dz = (z1 - z0) / frames
+        filters.append(
+            f"scale={width*2}:{height*2},"
+            f"zoompan=z='{z0:.4f}+on*{dz:.6f}':"
+            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps={fps}"
+        )
+    elif abs(scale_factor - 1.0) > 0.01 or abs(pos_x) > 0.005 or abs(pos_y) > 0.005:
         zw = max(64, int(round(width * scale_factor)))
         zh = max(64, int(round(height * scale_factor)))
         if scale_factor >= 1.0:
@@ -242,7 +341,9 @@ def _build_video_filters(
     opacity = max(0.0, min(1.0, float(clip.get("opacity", 1.0))))
 
     if abs(brightness) > 0.005 or abs(contrast - 1.0) > 0.005 or abs(saturation - 1.0) > 0.005:
-        filters.append(f"eq=brightness={brightness:.3f}:contrast={contrast:.3f}:saturation={saturation:.3f}")
+        filters.append(
+            f"eq=brightness={brightness:.3f}:contrast={contrast:.3f}:saturation={saturation:.3f}"
+        )
     if abs(hue) > 0.5:
         filters.append(f"hue=h={hue:.1f}")
     if sepia > 0.05:
@@ -260,7 +361,7 @@ def _build_video_filters(
     if opacity < 0.99:
         filters.append(f"eq=brightness={(opacity - 1.0) * 0.5:.3f}:contrast={opacity:.3f}")
 
-    # 5. Transiciones de entrada / salida
+    # 5. Transiciones
     trans_in = str(clip.get("transitionIn", "none"))
     trans_dur = max(0.1, min(clip_dur / 2.0, float(clip.get("transitionDuration", 0.5))))
     if trans_in in ("fade", "dissolve", "zoom", "slide-left", "slide-right"):
@@ -281,24 +382,29 @@ def render_timeline(
     output_path: str,
     progress_callback: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Renderiza el timeline JSON completo sobre los archivos ORIGINALES en alta calidad."""
+    """Renderiza el timeline JSON completo (MP4 720p/1080p 30/60fps o solo audio MP3)."""
     clips = timeline.get("clips", [])
+    overlay_videos = timeline.get("overlayVideos", [])
     audio_clips = timeline.get("audioClips", [])
     image_overlays = timeline.get("imageOverlays", [])
     overlays = timeline.get("overlays", [])
 
-    if not clips:
+    export_format = str(timeline.get("exportFormat", "mp4")).lower()  # "mp4" | "mp3"
+    quality = str(timeline.get("exportQuality", "1080p")).lower()  # "720p" | "1080p"
+
+    if not clips and export_format != "mp3":
         raise ValueError("El timeline no contiene clips de video para renderizar.")
 
     aspect = timeline.get("aspectRatio", "16:9")
-    width, height = ASPECT_DIMENSIONS.get(aspect, (1920, 1080))
+    dims_map = ASPECT_DIMENSIONS_720 if quality == "720p" else ASPECT_DIMENSIONS_1080
+    width, height = dims_map.get(aspect, (1920, 1080))
     fps = int(timeline.get("fps", 30))
 
     unique_sources: list[str] = []
     source_idx: dict[str, int] = {}
     source_meta: dict[str, dict[str, Any]] = {}
 
-    for item in [*clips, *audio_clips, *image_overlays]:
+    for item in [*clips, *overlay_videos, *audio_clips, *image_overlays]:
         sid = item["sourceId"]
         if sid not in source_idx:
             path = source_paths[sid]
@@ -325,18 +431,21 @@ def render_timeline(
         reverse = bool(clip.get("reverse", False))
         muted = bool(clip.get("muted", False))
         volume = 0.0 if muted else max(0.0, min(2.0, float(clip.get("volume", 1.0))))
+        voice_enhance = bool(clip.get("voiceEnhance", False))
         clip_dur = (end - start) / speed
         total_duration += clip_dur
 
-        v_chain = _build_video_filters(clip, width, height, fps, clip_dur)
-        filter_parts.append(f"[{idx}:v]{v_chain}[v{i}]")
+        if export_format != "mp3":
+            v_chain = _build_video_filters(clip, width, height, fps, clip_dur)
+            filter_parts.append(f"[{idx}:v]{v_chain}[v{i}]")
 
         if source_meta[sid]["has_audio"] and volume > 0.0:
             rev_a = ",areverse" if reverse else ""
+            enh_a = f",{VOICE_ENHANCE_FILTER}" if voice_enhance else ""
             a_chain = (
                 f"[{idx}:a]atrim=start={start:.4f}:end={end:.4f},"
-                f"asetpts=PTS-STARTPTS{rev_a},{_atempo_chain(speed)},"
-                f"volume={volume:.3f},"
+                f"asetpts=PTS-STARTPTS{rev_a},{_atempo_chain(speed)}"
+                f"{enh_a},volume={volume:.3f},"
                 f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a{i}]"
             )
         else:
@@ -345,14 +454,31 @@ def render_timeline(
                 f"atrim=duration={clip_dur:.4f}[a{i}]"
             )
         filter_parts.append(a_chain)
-        concat_inputs.append(f"[v{i}][a{i}]")
+        concat_inputs.append(f"[a{i}]" if export_format == "mp3" else f"[v{i}][a{i}]")
 
     n_clips = len(clips)
-    filter_parts.append(
-        f"{''.join(concat_inputs)}concat=n={n_clips}:v=1:a=1[vbase][abase]"
-    )
+    if n_clips > 0:
+        if export_format == "mp3":
+            filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_clips}:v=0:a=1[abase]")
+        else:
+            filter_parts.append(
+                f"{''.join(concat_inputs)}concat=n={n_clips}:v=1:a=1[vbase][abase]"
+            )
+    else:
+        # Solo audio sin clips de video
+        max_a = max(
+            (
+                float(a.get("timelineStart", 0)) + max(0.1, float(a.get("sourceEnd", 1)) - float(a.get("sourceStart", 0)))
+                for a in audio_clips
+            ),
+            default=1.0,
+        )
+        total_duration = max_a
+        filter_parts.append(
+            f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={total_duration:.4f}[abase]"
+        )
 
-    # Mezclar pistas independientes de audio (música, voz, audio extraído)
+    # Mezclar pistas independientes de audio (A1/A2) + audio opcional de V2
     mix_labels = ["[abase]"]
     for k, aclip in enumerate(audio_clips):
         sid = aclip["sourceId"]
@@ -371,20 +497,44 @@ def render_timeline(
         delay_ms = int(round(tl_start * 1000))
         fade_in = max(0.0, min(a_dur / 2.0, float(aclip.get("fadeIn", 0.0))))
         fade_out = max(0.0, min(a_dur / 2.0, float(aclip.get("fadeOut", 0.0))))
+        voice_enhance = bool(aclip.get("voiceEnhance", False))
 
         fade_parts = []
         if fade_in > 0.01:
             fade_parts.append(f"afade=t=in:st=0:d={fade_in:.3f}")
         if fade_out > 0.01:
-            fade_out_start = max(0.0, a_dur - fade_out)
-            fade_parts.append(f"afade=t=out:st={fade_out_start:.3f}:d={fade_out:.3f}")
+            fade_parts.append(f"afade=t=out:st={max(0.0, a_dur - fade_out):.3f}:d={fade_out:.3f}")
         fade_str = ("," + ",".join(fade_parts)) if fade_parts else ""
+        enh_str = f",{VOICE_ENHANCE_FILTER}" if voice_enhance else ""
 
         lbl = f"ax{k}"
         filter_parts.append(
             f"[{idx}:a]atrim=start={a_start:.4f}:end={a_end:.4f},"
-            f"asetpts=PTS-STARTPTS,volume={vol:.3f}{fade_str},"
+            f"asetpts=PTS-STARTPTS{enh_str},volume={vol:.3f}{fade_str},"
             f"adelay={delay_ms}|{delay_ms},"
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{lbl}]"
+        )
+        mix_labels.append(f"[{lbl}]")
+
+    # Audio de clips V2 (si no están silenciados)
+    for p_i, ov_v in enumerate(overlay_videos):
+        sid = ov_v["sourceId"]
+        if not source_meta[sid]["has_audio"] or bool(ov_v.get("muted", True)):
+            continue
+        vol = max(0.0, min(2.0, float(ov_v.get("volume", 0.8))))
+        if vol <= 0.0:
+            continue
+        idx = source_idx[sid]
+        v_start = max(0.0, float(ov_v.get("sourceStart", 0.0)))
+        v_end = float(ov_v.get("sourceEnd", source_meta[sid]["duration"]))
+        if v_end <= v_start:
+            continue
+        tl_start = max(0.0, float(ov_v.get("timelineStart", 0.0)))
+        delay_ms = int(round(tl_start * 1000))
+        lbl = f"av2_{p_i}"
+        filter_parts.append(
+            f"[{idx}:a]atrim=start={v_start:.4f}:end={v_end:.4f},"
+            f"asetpts=PTS-STARTPTS,volume={vol:.3f},adelay={delay_ms}|{delay_ms},"
             f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{lbl}]"
         )
         mix_labels.append(f"[{lbl}]")
@@ -396,8 +546,71 @@ def render_timeline(
     else:
         filter_parts.append("[abase]acopy[aout]")
 
-    # Capas de Imágenes / Logos / Stickers (I1)
+    # Si solo quiere Audio MP3 -> exportar rápido
+    if export_format == "mp3":
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            *input_args,
+            "-filter_complex",
+            ";".join(filter_parts),
+            "-map",
+            "[aout]",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "320k",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            output_path,
+        ]
+        if progress_callback:
+            progress_callback(25, "Exportando mezcla de audio MP3 (320k)...")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        _, stderr = proc.communicate()
+        if proc.returncode != 0:
+            raise RuntimeError(f"FFmpeg MP3 falló: {stderr[-600:]}")
+        return {"duration": round(total_duration, 2), "resolution": "Audio MP3 320k", "encoder": "libmp3lame"}
+
+    # Composición de Video V2 (B-Roll / Picture-in-Picture + Chroma Key)
     last_v = "vbase"
+    for p_i, ov_v in enumerate(overlay_videos):
+        sid = ov_v["sourceId"]
+        idx = source_idx[sid]
+        v_start = max(0.0, float(ov_v.get("sourceStart", 0.0)))
+        v_end = float(ov_v.get("sourceEnd", source_meta[sid]["duration"]))
+        if v_end <= v_start:
+            continue
+        tl_start = max(0.0, float(ov_v.get("timelineStart", 0.0)))
+        tl_end = tl_start + (v_end - v_start)
+        scale_pct = max(10.0, min(100.0, float(ov_v.get("scale", 35.0)))) / 100.0
+        target_w = max(64, int(round(width * scale_pct / 2) * 2))
+        x_pct = max(0.0, min(100.0, float(ov_v.get("x", 80.0)))) / 100.0
+        y_pct = max(0.0, min(100.0, float(ov_v.get("y", 78.0)))) / 100.0
+        alpha = max(0.05, min(1.0, float(ov_v.get("opacity", 1.0))))
+        chroma = bool(ov_v.get("chromaKey", False))
+        chroma_color = str(ov_v.get("chromaColor", "#00ff00")).replace("#", "0x")
+        chroma_sim = max(0.05, min(0.6, float(ov_v.get("chromaSimilarity", 0.25))))
+
+        chroma_part = f",colorkey={chroma_color}:{chroma_sim:.2f}:0.10" if chroma else ""
+        ov_lbl = f"pip{p_i}"
+        next_v = f"vpip{p_i}"
+        filter_parts.append(
+            f"[{idx}:v]trim=start={v_start:.4f}:end={v_end:.4f},"
+            f"setpts=PTS-STARTPTS+{tl_start:.4f}/TB,fps={fps},"
+            f"scale={target_w}:-2,format=rgba{chroma_part},"
+            f"colorchannelmixer=aa={alpha:.3f}[{ov_lbl}]"
+        )
+        filter_parts.append(
+            f"[{last_v}][{ov_lbl}]overlay="
+            f"x=(W-w)*{x_pct:.3f}:y=(H-h)*{y_pct:.3f}:"
+            f"enable='between(t,{tl_start:.3f},{tl_end:.3f})':eof_action=pass[{next_v}]"
+        )
+        last_v = next_v
+
+    # Imágenes / Logos (I1)
     for m, img in enumerate(image_overlays):
         sid = img["sourceId"]
         idx = source_idx[sid]
@@ -421,7 +634,7 @@ def render_timeline(
         )
         last_v = next_v
 
-    # Capas de Texto avanzadas (T1)
+    # Textos / Subtítulos (T1)
     for j, ov in enumerate(overlays):
         text = str(ov.get("text", "")).strip()
         if not text:
@@ -429,6 +642,8 @@ def render_timeline(
         t_start = max(0.0, float(ov.get("startTime", 0.0)))
         t_end = max(t_start + 0.1, float(ov.get("endTime", total_duration)))
         font_size = int(ov.get("fontSize", 54))
+        if quality == "720p":
+            font_size = max(18, int(round(font_size * 0.67)))
         color = str(ov.get("color", "#FFFFFF"))
         font_family = str(ov.get("fontFamily", "sans"))
         font_path = FONT_MAP.get(font_family, FONT_MAP["sans"])
@@ -456,7 +671,7 @@ def render_timeline(
     v_codec = (
         ["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "21", "-b:v", "0"]
         if use_gpu
-        else ["-c:v", "libx264", "-preset", "medium", "-crf", "20"]
+        else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
     )
 
     cmd = [
@@ -486,7 +701,7 @@ def render_timeline(
     ]
 
     if progress_callback:
-        progress_callback(20, f"Renderizando con {'GPU NVIDIA' if use_gpu else 'CPU'}...")
+        progress_callback(20, f"Renderizando {quality} {fps}fps con {'GPU NVIDIA' if use_gpu else '4 vCPU'}...")
 
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1
@@ -500,7 +715,7 @@ def render_timeline(
                 ratio = min(1.0, max(0.0, (us / 1_000_000.0) / total_duration))
                 pct = int(20 + ratio * 65)
                 if progress_callback:
-                    progress_callback(pct, "Renderizando video + efectos + audio...")
+                    progress_callback(pct, f"Renderizando {quality} {fps}fps...")
             except ValueError:
                 pass
 

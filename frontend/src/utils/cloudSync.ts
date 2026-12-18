@@ -88,9 +88,11 @@ export async function syncLocalAssetToDrive(
     });
   }
 
-  notify(localAsset.id, "Subiendo a Drive...");
+  notify(localAsset.id, "Subiendo 0%...");
   try {
-    const res = await uploadMediaToDrive(state.connection, fileToUpload);
+    const res = await uploadMediaToDrive(state.connection, fileToUpload, (pct) => {
+      notify(localAsset.id, `Subiendo a Drive ${pct}%`);
+    });
     const driveId = res.file.id;
     useEditorStore
       .getState()
@@ -117,7 +119,7 @@ export async function importMediaFileWithPersistence(
   file: File,
   options?: {
     addToTimeline?: boolean;
-    targetTrack?: "I1" | "V1" | "A1" | "A2";
+    targetTrack?: "I1" | "V2" | "V1" | "A1" | "A2";
     dropTime?: number;
   }
 ): Promise<MediaAsset | null> {
@@ -134,6 +136,8 @@ export async function importMediaFileWithPersistence(
       if (asset.kind === "image") {
         store.addImageOverlayFromAsset(asset, options.dropTime);
       }
+    } else if (asset.kind === "video" && target === "V2") {
+      store.addVideoOverlayFromAsset(asset, options.dropTime);
     } else if (asset.kind === "video" && (!target || target === "V1")) {
       store.addClipFromAsset(asset);
     } else {

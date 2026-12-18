@@ -3,7 +3,9 @@ import {
   AlertTriangle,
   CheckCircle2,
   ExternalLink,
+  Film,
   Loader2,
+  Music,
   Sparkles,
   X,
 } from "lucide-react";
@@ -20,6 +22,7 @@ export function RenderModal({
 }) {
   const {
     clips,
+    overlayVideos,
     audioClips,
     imageOverlays,
     overlays,
@@ -31,11 +34,20 @@ export function RenderModal({
   const [job, setJob] = useState<CloudJobStatus | null>(null);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [exportFormat, setExportFormat] = useState<"mp4" | "mp3">("mp4");
+  const [exportQuality, setExportQuality] = useState<"1080p" | "720p">("1080p");
+  const [fps, setFps] = useState<30 | 60>(30);
 
   const hasLocalOnly =
     clips.some((c) => c.origin === "local") ||
+    overlayVideos.some((v) => v.origin === "local") ||
     audioClips.some((a) => a.origin === "local") ||
     imageOverlays.some((i) => i.origin === "local");
+
+  const hasContent =
+    exportFormat === "mp3"
+      ? clips.length > 0 || audioClips.length > 0
+      : clips.length > 0;
 
   useEffect(() => {
     if (!job || job.status === "done" || job.status === "error") return;
@@ -59,14 +71,21 @@ export function RenderModal({
     setStarting(true);
     setError(null);
     try {
-      const payload = exportProjectPayload();
+      const payload = exportProjectPayload({
+        exportFormat,
+        exportQuality,
+        fps,
+      });
       const jobId = await requestCloudRender(connection, payload);
       setJob({
         id: jobId,
         type: "render",
         status: "queued",
         progress: 2,
-        message: "Despertando GPU NVIDIA T4 en Modal...",
+        message:
+          exportFormat === "mp3"
+            ? "Preparando mezcla de audio MP3 (320k) en Modal..."
+            : `Despertando servidor cloud (${exportQuality} ${fps}fps) en Modal...`,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo iniciar el render.");
@@ -82,7 +101,7 @@ export function RenderModal({
           <div className="flex items-center gap-2">
             <Sparkles className="w-5 h-5 text-cyan-400" />
             <h3 className="text-sm font-semibold text-zinc-100">
-              Exportar en la nube (GPU NVIDIA T4)
+              Exportar en la nube (Modal.com)
             </h3>
           </div>
           <button
@@ -93,16 +112,101 @@ export function RenderModal({
           </button>
         </div>
 
+        {/* Selector de formato y calidad */}
+        <div className="space-y-3 rounded-xl bg-zinc-900/60 border border-zinc-800 p-3">
+          <div className="space-y-1.5">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              Formato de salida
+            </span>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                onClick={() => setExportFormat("mp4")}
+                disabled={Boolean(job && job.status !== "error")}
+                className={`flex items-center justify-center gap-1.5 text-xs py-2 rounded-lg border transition cursor-pointer ${
+                  exportFormat === "mp4"
+                    ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 font-semibold"
+                    : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Film className="w-3.5 h-3.5" /> Video MP4
+              </button>
+              <button
+                onClick={() => setExportFormat("mp3")}
+                disabled={Boolean(job && job.status !== "error")}
+                className={`flex items-center justify-center gap-1.5 text-xs py-2 rounded-lg border transition cursor-pointer ${
+                  exportFormat === "mp3"
+                    ? "bg-emerald-500/20 border-emerald-400 text-emerald-200 font-semibold"
+                    : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Music className="w-3.5 h-3.5" /> Solo Audio MP3
+              </button>
+            </div>
+          </div>
+
+          {exportFormat === "mp4" && (
+            <div className="grid grid-cols-2 gap-2.5">
+              <div className="space-y-1">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Resolución
+                </span>
+                <div className="grid grid-cols-2 gap-1">
+                  {(["1080p", "720p"] as const).map((q) => (
+                    <button
+                      key={q}
+                      onClick={() => setExportQuality(q)}
+                      disabled={Boolean(job && job.status !== "error")}
+                      className={`text-[11px] py-1.5 rounded-md border transition cursor-pointer ${
+                        exportQuality === q
+                          ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 font-semibold"
+                          : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {q === "1080p" ? "1080p HD" : "720p Ráp."}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Fluidez (FPS)
+                </span>
+                <div className="grid grid-cols-2 gap-1">
+                  {([30, 60] as const).map((rate) => (
+                    <button
+                      key={rate}
+                      onClick={() => setFps(rate)}
+                      disabled={Boolean(job && job.status !== "error")}
+                      className={`text-[11px] py-1.5 rounded-md border transition cursor-pointer ${
+                        fps === rate
+                          ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 font-semibold"
+                          : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {rate} fps
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
         <div className="rounded-lg bg-zinc-900/80 border border-zinc-800 p-3 text-xs space-y-1 text-zinc-300">
           <p>
             <span className="text-zinc-500">Proyecto:</span> {projectName}
           </p>
           <p>
-            <span className="text-zinc-500">Formato:</span> {aspectRatio} (Full HD 30 fps)
+            <span className="text-zinc-500">Salida:</span>{" "}
+            {exportFormat === "mp3"
+              ? "Audio MP3 320 kbps (Estudio)"
+              : `${aspectRatio} · ${exportQuality} · ${fps} fps (H.264)`}
           </p>
           <p>
-            <span className="text-zinc-500">Contenido:</span> {clips.length} video(s) ·{" "}
-            {audioClips.length} audio(s) · {imageOverlays.length} img · {overlays.length} texto(s)
+            <span className="text-zinc-500">Contenido:</span> {clips.length} V1 ·{" "}
+            {overlayVideos.length} V2 · {audioClips.length} audio ·{" "}
+            {imageOverlays.length} img · {overlays.length} texto
           </p>
           <p>
             <span className="text-zinc-500">Destino:</span> Google Drive →{" "}
@@ -114,9 +218,9 @@ export function RenderModal({
           <div className="flex items-start gap-2 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 p-3 rounded-lg">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
             <span>
-              Tu timeline contiene medios cargados localmente. Para renderizar con GPU en
-              Modal, conecta Modal y súbelos a <code>MiEditorVideo/01_Originales</code> en
-              Google Drive.
+              Tu timeline contiene medios que aún están solo en local. Haz clic en «Subir
+              a Drive» en el panel de Medios (o espera a que termine la subida automática)
+              para renderizar en la nube.
             </span>
           </div>
         )}
@@ -180,11 +284,11 @@ export function RenderModal({
           {(!job || job.status === "error") && (
             <button
               onClick={handleStartRender}
-              disabled={starting || hasLocalOnly || clips.length === 0}
+              disabled={starting || hasLocalOnly || !hasContent}
               className="inline-flex items-center gap-1.5 text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 text-zinc-950 px-4 py-2 rounded-lg cursor-pointer disabled:opacity-40"
             >
               {starting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              Iniciar Render GPU
+              {exportFormat === "mp3" ? "Exportar MP3 en Nube" : "Iniciar Render en Nube"}
             </button>
           )}
         </div>

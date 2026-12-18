@@ -35,6 +35,7 @@ export default function App() {
         state.aspectRatio !== prev.aspectRatio ||
         state.assets !== prev.assets ||
         state.clips !== prev.clips ||
+        state.overlayVideos !== prev.overlayVideos ||
         state.audioClips !== prev.audioClips ||
         state.imageOverlays !== prev.imageOverlays ||
         state.overlays !== prev.overlays ||
@@ -84,7 +85,25 @@ export default function App() {
 
       if (e.code === "Space") {
         e.preventDefault();
+        state.setPlaybackSpeed(1);
         state.togglePlay();
+      } else if (key === "j" && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        state.setIsPlaying(false);
+        state.setPlaybackSpeed(1);
+        state.setCurrentTime(Math.max(0, state.currentTime - 2));
+      } else if (key === "k" && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        state.setIsPlaying(false);
+        state.setPlaybackSpeed(1);
+      } else if (key === "l" && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        if (state.isPlaying) {
+          state.setPlaybackSpeed(state.playbackSpeed >= 2 ? 1 : 2);
+        } else {
+          state.setPlaybackSpeed(1);
+          state.setIsPlaying(true);
+        }
       } else if (key === "v" && !e.ctrlKey && !e.metaKey) {
         state.setActiveTool("select");
       } else if (key === "c" && !e.ctrlKey && !e.metaKey) {
@@ -99,6 +118,9 @@ export default function App() {
         if (state.selectedClipId) {
           e.preventDefault();
           state.deleteClip(state.selectedClipId);
+        } else if (state.selectedVideoOverlayId) {
+          e.preventDefault();
+          state.deleteVideoOverlay(state.selectedVideoOverlayId);
         } else if (state.selectedAudioId) {
           e.preventDefault();
           state.deleteAudioClip(state.selectedAudioId);

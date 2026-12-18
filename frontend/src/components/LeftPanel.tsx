@@ -1,8 +1,11 @@
+import { useState } from "react";
 import {
+  Captions,
   Check,
   Film,
   Image as ImageIcon,
   Layers,
+  Loader2,
   Music,
   PanelLeftClose,
   Plus,
@@ -17,6 +20,7 @@ import {
 } from "../store/useEditorStore";
 import { FilterPresetId, TextOverlay, TransitionType } from "../types/editor";
 import { FILTER_PRESETS } from "../utils/media";
+import { fetchJobStatus, requestTranscription } from "../services/api";
 import { MediaBin } from "./MediaBin";
 
 const TEXT_TEMPLATES: Array<{
@@ -144,36 +148,97 @@ export function LeftPanel({ onOpenSettings }: { onOpenSettings: () => void }) {
     activeSidebarTab,
     leftPanelOpen,
     toggleLeftPanel,
+    connection,
     clips,
+    overlayVideos,
     audioClips,
     imageOverlays,
     overlays,
     selectedClipId,
+    selectedVideoOverlayId,
     selectedAudioId,
     selectedImageId,
     selectedOverlayId,
     currentTime,
     addTextOverlay,
+    addSubtitlesBatch,
     applyFilterPreset,
     updateClip,
     selectClip,
+    selectVideoOverlay,
     selectAudio,
     selectImage,
     selectOverlay,
     deleteClip,
+    deleteVideoOverlay,
     deleteAudioClip,
     deleteImageOverlay,
     deleteOverlay,
   } = useEditorStore();
 
+  const [subLang, setSubLang] = useState<"es" | "en" | "auto">("es");
+  const [subStatus, setSubStatus] = useState<string | null>(null);
+  const [subBusy, setSubBusy] = useState(false);
+
   if (!leftPanelOpen) return null;
 
-  // Para Filtros y Transiciones: aplica al clip seleccionado o al clip bajo el cabezal
   const targetClip =
     clips.find((c) => c.id === selectedClipId) ||
     getClipAtTimelineTime(clips, currentTime)?.clip ||
     clips[0] ||
     null;
+
+  const handleGenerateAiSubtitles = async () => {
+    if (!targetClip) {
+      setSubStatus("Añade un clip de video al timeline primero.");
+      return;
+    }
+    if (targetClip.origin !== "drive" || !connection.apiUrl || !connection.appSecret) {
+      setSubStatus("Conecta tu clave de Modal y espera a que el clip suba a Drive.");
+      return;
+    }
+    setSubBusy(true);
+    setSubStatus("Iniciando IA Whisper...");
+    let offset = 0;
+    for (const c of clips) {
+      if (c.id === targetClip.id) break;
+      offset += getClipDuration(c);
+    }
+    try {
+      const jobId = await requestTranscription(connection, {
+        sourceId: targetClip.sourceId,
+        sourceStart: targetClip.sourceStart,
+        sourceEnd: targetClip.sourceEnd,
+        timelineOffset: offset,
+        language: subLang,
+      });
+      const poll = async () => {
+        const st = await fetchJobStatus(connection, jobId);
+        if (st.status === "done") {
+          const subs = st.subtitles || [];
+          if (subs.length) {
+            addSubtitlesBatch(subs);
+            setSubStatus(`¡${subs.length} subtítulos creados en T1!`);
+          } else {
+            setSubStatus("No se detectó voz en el clip.");
+          }
+          setSubBusy(false);
+          return;
+        }
+        if (st.status === "error") {
+          setSubStatus(st.message || "Error generando subtítulos.");
+          setSubBusy(false);
+          return;
+        }
+        setSubStatus(`${st.message} (${st.progress}%)`);
+        setTimeout(poll, 2200);
+      };
+      setTimeout(poll, 1800);
+    } catch (err) {
+      setSubStatus(err instanceof Error ? err.message : "Error de conexión.");
+      setSubBusy(false);
+    }
+  };
 
   if (activeSidebarTab === "media") {
     return <MediaBin onOpenSettings={onOpenSettings} onCollapse={toggleLeftPanel} />;
@@ -199,12 +264,59 @@ export function LeftPanel({ onOpenSettings }: { onOpenSettings: () => void }) {
       </div>
 
       <div className="flex-1 overflow-y-auto p-3 space-y-3">
-        {/* PANEL TEXTO */}
+        {/* PANEL TEXTO + SUBTÍTULOS IA */}
         {activeSidebarTab === "text" && (
           <>
-            <p className="text-[11px] text-zinc-400 leading-relaxed">
-              Haz clic en un estilo para añadirlo en el cabezal. Luego puedes{" "}
-              <strong className="text-zinc-200">arrastrarlo directo sobre el video</strong>.
+            <div className="rounded-xl border border-amber-500/35 bg-gradient-to-br from-amber-500/10 to-zinc-900 p-3 space-y-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
+                <Captions className="w-4 h-4" />
+                <span>Subtítulos Automáticos IA</span>
+              </div>
+              <p className="text-[11px] text-zinc-400 leading-snug">
+                Transcribe el clip activo con Whisper en la nube y genera subtítulos
+                sincronizados en <code className="text-amber-200">T1</code>.
+              </p>
+              <div className="grid grid-cols-3 gap-1 text-[10px]">
+                {(
+                  [
+                    ["es", "Español"],
+                    ["en", "Inglés"],
+                    ["auto", "Auto"],
+                  ] as const
+                ).map(([code, label]) => (
+                  <button
+                    key={code}
+                    onClick={() => setSubLang(code)}
+                    className={`py-1 rounded border cursor-pointer ${
+                      subLang === code
+                        ? "bg-amber-500/20 border-amber-400/60 text-amber-200 font-semibold"
+                        : "bg-zinc-950 border-zinc-800 text-zinc-400"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <button
+                onClick={handleGenerateAiSubtitles}
+                disabled={subBusy || !targetClip}
+                className="w-full inline-flex items-center justify-center gap-1.5 text-xs font-semibold bg-amber-400 hover:bg-amber-300 text-zinc-950 py-1.5 rounded-lg transition cursor-pointer disabled:opacity-40"
+              >
+                {subBusy ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                <span>{subBusy ? "Transcribiendo..." : "Generar Subtítulos IA"}</span>
+              </button>
+              {subStatus && (
+                <p className="text-[10px] text-amber-200/90 leading-tight">{subStatus}</p>
+              )}
+            </div>
+
+            <p className="text-[11px] text-zinc-400 leading-relaxed pt-1">
+              O añade un estilo manual en el cabezal y{" "}
+              <strong className="text-zinc-200">arrástralo sobre el video</strong>:
             </p>
             <div className="space-y-2">
               {TEXT_TEMPLATES.map((tpl) => (
@@ -436,6 +548,39 @@ export function LeftPanel({ onOpenSettings }: { onOpenSettings: () => void }) {
                           onClick={(e) => {
                             e.stopPropagation();
                             deleteImageOverlay(img.id);
+                          }}
+                          className="text-zinc-500 hover:text-rose-400 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {overlayVideos.length > 0 && (
+                  <div className="space-y-1">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-indigo-400/80 px-1">
+                      B-Roll / PiP V2 ({overlayVideos.length})
+                    </p>
+                    {overlayVideos.map((v) => (
+                      <div
+                        key={v.id}
+                        onClick={() => selectVideoOverlay(v.id)}
+                        className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs cursor-pointer border transition ${
+                          selectedVideoOverlayId === v.id
+                            ? "bg-indigo-500/15 border-indigo-400/50 text-indigo-100"
+                            : "bg-zinc-900/50 border-transparent hover:bg-zinc-900 text-zinc-300"
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Film className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                          <span className="truncate">{v.name}</span>
+                        </div>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            deleteVideoOverlay(v.id);
                           }}
                           className="text-zinc-500 hover:text-rose-400 cursor-pointer"
                         >

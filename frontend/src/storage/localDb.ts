@@ -14,6 +14,7 @@ import {
   TimelineClip,
   TimelineMarker,
   TrackControlState,
+  VideoOverlayClip,
 } from "../types/editor";
 
 const DB_NAME = "mi_editor_video_db";
@@ -31,11 +32,12 @@ export interface SavedWorkspaceSnapshot {
   currentTime: number;
   assets: MediaAsset[];
   clips: TimelineClip[];
+  overlayVideos?: VideoOverlayClip[];
   audioClips: AudioClip[];
   imageOverlays: ImageOverlay[];
   overlays: TextOverlay[];
   markers: TimelineMarker[];
-  tracks: Record<"T1" | "I1" | "V1" | "A1" | "A2", TrackControlState>;
+  tracks: Record<"T1" | "I1" | "V2" | "V1" | "A1" | "A2", TrackControlState>;
 }
 
 interface StoredBlobRecord {

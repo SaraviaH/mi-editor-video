@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   AlignCenterHorizontal,
   AlignCenterVertical,
@@ -8,17 +9,22 @@ import {
   ArrowLeft,
   ArrowRight,
   AudioLines,
+  Captions,
   Copy,
   Crop,
+  Film,
   FlipHorizontal,
   FlipVertical,
   Gauge,
   Image as ImageIcon,
+  Loader2,
+  Mic,
   Music,
   PanelRightClose,
   Rewind,
   RotateCcw,
   RotateCw,
+  Scissors,
   Sliders,
   Sparkles,
   Sun,
@@ -30,10 +36,17 @@ import {
 import {
   getAudioClipDuration,
   getClipDuration,
+  getVideoOverlayDuration,
   useEditorStore,
 } from "../store/useEditorStore";
 import { FilterPresetId, TransitionType } from "../types/editor";
-import { FILTER_PRESETS } from "../utils/media";
+import { detectSpeechSegmentsLocally, FILTER_PRESETS } from "../utils/media";
+import { getMediaBlob } from "../storage/localDb";
+import {
+  fetchJobStatus,
+  requestSilenceAnalysis,
+  requestTranscription,
+} from "../services/api";
 import { AccordionSection } from "./ui/AccordionSection";
 import { ScrubInput } from "./ui/ScrubInput";
 
@@ -51,21 +64,28 @@ const COLOR_SWATCHES = [
 export function Inspector() {
   const {
     clips,
+    overlayVideos,
     audioClips,
     imageOverlays,
     overlays,
+    connection,
     rightPanelOpen,
     toggleRightPanel,
     selectedClipId,
+    selectedVideoOverlayId,
     selectedAudioId,
     selectedImageId,
     selectedOverlayId,
     updateClip,
     applyFilterPreset,
     extractAudioFromClip,
+    applySpeechSegmentsToClip,
+    addSubtitlesBatch,
     moveClip,
     duplicateClip,
     deleteClip,
+    updateVideoOverlay,
+    deleteVideoOverlay,
     updateAudioClip,
     duplicateAudioClip,
     deleteAudioClip,
@@ -75,35 +95,129 @@ export function Inspector() {
     deleteOverlay,
   } = useEditorStore();
 
+  const [aiBusy, setAiBusy] = useState<string | null>(null);
+  const [aiMessage, setAiMessage] = useState<string | null>(null);
+
   if (!rightPanelOpen) return null;
 
   const clip = clips.find((c) => c.id === selectedClipId) || null;
+  const pip = overlayVideos.find((v) => v.id === selectedVideoOverlayId) || null;
   const audio = audioClips.find((a) => a.id === selectedAudioId) || null;
   const image = imageOverlays.find((i) => i.id === selectedImageId) || null;
   const overlay = overlays.find((o) => o.id === selectedOverlayId) || null;
 
+  // Auto-Jumpcut (Quitar silencios): instantáneo en local con WebAudio o en la nube con FFmpeg
+  const handleAutoCutSilences = async () => {
+    if (!clip) return;
+    setAiBusy("Analizando silencios...");
+    setAiMessage(null);
+    try {
+      let segments: Array<{ start: number; end: number }> = [];
+      const localBlob = await getMediaBlob(clip.sourceId).catch(() => null);
+      if (localBlob) {
+        segments = await detectSpeechSegmentsLocally(
+          localBlob,
+          clip.sourceStart,
+          clip.sourceEnd
+        );
+      } else if (clip.origin === "drive" && connection.apiUrl && connection.appSecret) {
+        segments = await requestSilenceAnalysis(connection, {
+          sourceId: clip.sourceId,
+          sourceStart: clip.sourceStart,
+          sourceEnd: clip.sourceEnd,
+        });
+      } else {
+        throw new Error("Conecta Modal o usa un clip cargado para analizar silencios.");
+      }
+
+      if (segments.length <= 1) {
+        setAiMessage("No se detectaron silencios largos para cortar.");
+      } else {
+        applySpeechSegmentsToClip(clip.id, segments);
+        setAiMessage(`¡Listo! Se cortó en ${segments.length} tramos sin silencios.`);
+      }
+    } catch (err) {
+      setAiMessage(err instanceof Error ? err.message : "Error analizando silencios.");
+    } finally {
+      setAiBusy(null);
+    }
+  };
+
+  // Subtítulos automáticos con IA (faster-whisper en Modal)
+  const handleAutoSubtitles = async () => {
+    if (!clip) return;
+    if (clip.origin !== "drive" || !connection.apiUrl || !connection.appSecret) {
+      setAiMessage("Espera a que el clip termine de subir a Google Drive (Modal OK).");
+      return;
+    }
+    setAiBusy("Iniciando Whisper IA...");
+    setAiMessage(null);
+
+    let clipStartOnTimeline = 0;
+    for (const c of clips) {
+      if (c.id === clip.id) break;
+      clipStartOnTimeline += getClipDuration(c);
+    }
+
+    try {
+      const jobId = await requestTranscription(connection, {
+        sourceId: clip.sourceId,
+        sourceStart: clip.sourceStart,
+        sourceEnd: clip.sourceEnd,
+        timelineOffset: clipStartOnTimeline,
+        language: "es",
+      });
+
+      const poll = async () => {
+        const st = await fetchJobStatus(connection, jobId);
+        if (st.status === "done") {
+          const subs = st.subtitles || [];
+          if (subs.length) {
+            addSubtitlesBatch(subs);
+            setAiMessage(`¡${subs.length} subtítulos añadidos en T1!`);
+          } else {
+            setAiMessage("No se detectó voz clara en este clip.");
+          }
+          setAiBusy(null);
+          return;
+        }
+        if (st.status === "error") {
+          setAiMessage(st.message || "Error transcribiendo audio.");
+          setAiBusy(null);
+          return;
+        }
+        setAiBusy(`${st.message} (${st.progress}%)`);
+        setTimeout(poll, 2200);
+      };
+      setTimeout(poll, 1800);
+    } catch (err) {
+      setAiMessage(err instanceof Error ? err.message : "Error iniciando subtítulos IA.");
+      setAiBusy(null);
+    }
+  };
+
   return (
     <aside className="w-76 border-l border-zinc-800/90 bg-[#0c0c0f] flex flex-col shrink-0 min-h-0">
-      {/* Cabecera */}
       <div className="h-10 px-3 border-b border-zinc-800/80 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <Sliders className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
           <h2 className="text-[11px] font-bold uppercase tracking-widest text-zinc-300 truncate">
             {clip
               ? "Propiedades · Video"
-              : audio
-                ? "Propiedades · Audio"
-                : image
-                  ? "Propiedades · Imagen"
-                  : overlay
-                    ? "Propiedades · Texto"
-                    : "Inspector"}
+              : pip
+                ? "Propiedades · B-Roll V2"
+                : audio
+                  ? "Propiedades · Audio"
+                  : image
+                    ? "Propiedades · Imagen"
+                    : overlay
+                      ? "Propiedades · Texto"
+                      : "Inspector"}
           </h2>
         </div>
         <button
           onClick={toggleRightPanel}
           className="p-1 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 cursor-pointer"
-          title="Ocultar Inspector"
         >
           <PanelRightClose className="w-3.5 h-3.5" />
         </button>
@@ -112,8 +226,8 @@ export function Inspector() {
       <div className="flex-1 overflow-y-auto">
         {clip ? (
           <>
-            {/* Resumen del clip seleccionado + acción estrella */}
-            <div className="p-3 border-b border-zinc-800/80 bg-zinc-900/30 space-y-2.5">
+            {/* Resumen + Acciones rápidas IA / Audio */}
+            <div className="p-3 border-b border-zinc-800/80 bg-zinc-900/30 space-y-2">
               <div>
                 <p className="text-xs font-semibold text-zinc-100 truncate" title={clip.name}>
                   {clip.name}
@@ -123,6 +237,29 @@ export function Inspector() {
                   {clip.reverse ? " · REV" : ""}
                 </p>
               </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  onClick={handleAutoCutSilences}
+                  disabled={Boolean(aiBusy)}
+                  className="inline-flex items-center justify-center gap-1.5 text-[11px] font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 py-1.5 px-2 rounded-lg transition cursor-pointer disabled:opacity-40"
+                  title="Detecta y recorta pausas silenciosas automáticamente"
+                >
+                  <Scissors className="w-3.5 h-3.5" />
+                  <span>Quitar silencios</span>
+                </button>
+
+                <button
+                  onClick={handleAutoSubtitles}
+                  disabled={Boolean(aiBusy)}
+                  className="inline-flex items-center justify-center gap-1.5 text-[11px] font-semibold bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 py-1.5 px-2 rounded-lg transition cursor-pointer disabled:opacity-40"
+                  title="Generar subtítulos automáticos con IA Whisper"
+                >
+                  <Captions className="w-3.5 h-3.5" />
+                  <span>Subtítulos IA</span>
+                </button>
+              </div>
+
               <button
                 onClick={() => extractAudioFromClip(clip.id)}
                 className="w-full inline-flex items-center justify-center gap-2 text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 py-1.5 rounded-lg transition cursor-pointer"
@@ -130,11 +267,23 @@ export function Inspector() {
                 <AudioLines className="w-3.5 h-3.5" />
                 Extraer Audio a pista
               </button>
+
+              {aiBusy && (
+                <div className="flex items-center gap-1.5 text-[11px] text-cyan-300 bg-cyan-500/10 border border-cyan-500/30 rounded-md px-2 py-1.5">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span className="truncate">{aiBusy}</span>
+                </div>
+              )}
+              {aiMessage && !aiBusy && (
+                <div className="text-[11px] text-zinc-200 bg-zinc-900 border border-zinc-700 rounded-md px-2 py-1.5">
+                  {aiMessage}
+                </div>
+              )}
             </div>
 
-            {/* SECCIÓN 1: RECORTE Y TRANSFORMACIÓN (estilo Figma) */}
+            {/* SECCIÓN 1: RECORTE, TRANSFORMAR Y KEYFRAMES */}
             <AccordionSection
-              title="Recorte y Transformar"
+              title="Recorte, Transformar y Keyframes"
               icon={<Crop className="w-3.5 h-3.5 text-cyan-400" />}
               defaultOpen={true}
               action={
@@ -148,6 +297,7 @@ export function Inspector() {
                         cropLeft: 0,
                         cropRight: 0,
                         scale: 1,
+                        zoomEnd: 1,
                         posX: 0,
                         posY: 0,
                         rotation: 0,
@@ -188,7 +338,7 @@ export function Inspector() {
                   max={250}
                   step={5}
                   unit="%"
-                  onChange={(v) => updateClip(clip.id, { scale: v / 100 })}
+                  onChange={(v) => updateClip(clip.id, { scale: v / 100, zoomEnd: v / 100 })}
                 />
                 <ScrubInput
                   label="Opac"
@@ -198,6 +348,45 @@ export function Inspector() {
                   step={5}
                   unit="%"
                   onChange={(v) => updateClip(clip.id, { opacity: v / 100 })}
+                />
+              </div>
+
+              {/* Keyframes de Cámara (Animación Ken Burns) */}
+              <div className="space-y-1.5 pt-1 border-t border-zinc-800/60">
+                <div className="flex items-center justify-between text-[10px] text-zinc-400 uppercase font-semibold">
+                  <span>Animación Zoom (Keyframes)</span>
+                  <span className="font-mono text-cyan-400">
+                    {Math.round(clip.scale * 100)}% → {Math.round((clip.zoomEnd ?? clip.scale) * 100)}%
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1 text-[10px]">
+                  <button
+                    onClick={() => updateClip(clip.id, { scale: 1, zoomEnd: 1 }, true)}
+                    className="py-1 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 cursor-pointer"
+                  >
+                    Fijo
+                  </button>
+                  <button
+                    onClick={() => updateClip(clip.id, { scale: 1, zoomEnd: 1.22 }, true)}
+                    className="py-1 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-cyan-300 cursor-pointer"
+                  >
+                    Zoom In
+                  </button>
+                  <button
+                    onClick={() => updateClip(clip.id, { scale: 1.22, zoomEnd: 1 }, true)}
+                    className="py-1 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-indigo-300 cursor-pointer"
+                  >
+                    Zoom Out
+                  </button>
+                </div>
+                <ScrubInput
+                  label="Zoom Fin"
+                  value={Math.round((clip.zoomEnd ?? clip.scale) * 100)}
+                  min={50}
+                  max={250}
+                  step={5}
+                  unit="%"
+                  onChange={(v) => updateClip(clip.id, { zoomEnd: v / 100 })}
                 />
               </div>
 
@@ -255,7 +444,6 @@ export function Inspector() {
                 </button>
               </div>
 
-              {/* Recorte Crop % */}
               <div className="space-y-1.5 pt-1 border-t border-zinc-800/60">
                 <div className="flex items-center justify-between text-[10px] text-zinc-400 uppercase font-semibold">
                   <span>Recorte de bordes (Crop)</span>
@@ -268,7 +456,7 @@ export function Inspector() {
                           true
                         )
                       }
-                      className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-zinc-300 cursor-pointer"
+                      className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-300 cursor-pointer"
                     >
                       Cine
                     </button>
@@ -280,7 +468,7 @@ export function Inspector() {
                           true
                         )
                       }
-                      className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-zinc-300 cursor-pointer"
+                      className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-300 cursor-pointer"
                     >
                       0%
                     </button>
@@ -413,9 +601,9 @@ export function Inspector() {
               </div>
             </AccordionSection>
 
-            {/* SECCIÓN 3: VELOCIDAD, TIEMPO Y AUDIO */}
+            {/* SECCIÓN 3: TIEMPO, VELOCIDAD Y AUDIO + MEJORAR VOZ */}
             <AccordionSection
-              title="Tiempo, Velocidad y Audio"
+              title="Tiempo, Velocidad y Voz"
               icon={<Gauge className="w-3.5 h-3.5 text-emerald-400" />}
               defaultOpen={true}
             >
@@ -487,19 +675,37 @@ export function Inspector() {
               </div>
 
               {!clip.muted && (
-                <ScrubInput
-                  label="Volumen"
-                  value={Math.round(clip.volume * 100)}
-                  min={0}
-                  max={200}
-                  step={5}
-                  unit="%"
-                  onChange={(v) => updateClip(clip.id, { volume: v / 100 })}
-                />
+                <>
+                  <ScrubInput
+                    label="Volumen"
+                    value={Math.round(clip.volume * 100)}
+                    min={0}
+                    max={200}
+                    step={5}
+                    unit="%"
+                    onChange={(v) => updateClip(clip.id, { volume: v / 100 })}
+                  />
+                  <button
+                    onClick={() =>
+                      updateClip(clip.id, { voiceEnhance: !clip.voiceEnhance }, true)
+                    }
+                    className={`w-full inline-flex items-center justify-center gap-1.5 text-[11px] py-1.5 rounded-md border transition cursor-pointer ${
+                      clip.voiceEnhance
+                        ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-200 font-semibold"
+                        : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800"
+                    }`}
+                    title="Limpia ruido de micrófono, comprime y nivela volumen en FFmpeg"
+                  >
+                    <Mic className="w-3.5 h-3.5" />
+                    {clip.voiceEnhance
+                      ? "Mejora de Voz (Estudio): ACTIVA"
+                      : "Activar Mejora de Voz (Estudio)"}
+                  </button>
+                </>
               )}
             </AccordionSection>
 
-            {/* SECCIÓN 4: TRANSICIONES Y ORDEN */}
+            {/* SECCIÓN 4: TRANSICIONES Y ACCIONES */}
             <AccordionSection
               title="Transición y Acciones"
               icon={<Sparkles className="w-3.5 h-3.5 text-indigo-400" />}
@@ -566,6 +772,171 @@ export function Inspector() {
                   <Trash2 className="w-3.5 h-3.5" /> Eliminar
                 </button>
               </div>
+            </AccordionSection>
+          </>
+        ) : pip ? (
+          <>
+            {/* INSPECTOR PARA V2 (B-ROLL / PICTURE-IN-PICTURE + CHROMA KEY) */}
+            <div className="p-3 border-b border-zinc-800/80 bg-zinc-900/30">
+              <div className="flex items-center gap-2 text-xs font-semibold text-indigo-300">
+                <Film className="w-4 h-4 shrink-0" />
+                <span className="truncate">{pip.name}</span>
+              </div>
+              <p className="text-[11px] text-zinc-500 font-mono mt-0.5">
+                Pista V2 · {getVideoOverlayDuration(pip).toFixed(2)}s
+              </p>
+            </div>
+
+            <AccordionSection title="Posición y Tamaño (PiP)" defaultOpen={true}>
+              <div className="grid grid-cols-3 gap-1 text-[10px]">
+                <button
+                  onClick={() => updateVideoOverlay(pip.id, { x: 80, y: 78, scale: 32 }, true)}
+                  className="py-1 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 cursor-pointer"
+                >
+                  Esquina PiP
+                </button>
+                <button
+                  onClick={() => updateVideoOverlay(pip.id, { x: 50, y: 50, scale: 100 }, true)}
+                  className="py-1 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 cursor-pointer"
+                >
+                  B-Roll Full
+                </button>
+                <button
+                  onClick={() => updateVideoOverlay(pip.id, { x: 20, y: 22, scale: 32 }, true)}
+                  className="py-1 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 cursor-pointer"
+                >
+                  Arriba Izq
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <ScrubInput
+                  label="X"
+                  value={pip.x}
+                  min={0}
+                  max={100}
+                  unit="%"
+                  onChange={(v) => updateVideoOverlay(pip.id, { x: v })}
+                />
+                <ScrubInput
+                  label="Y"
+                  value={pip.y}
+                  min={0}
+                  max={100}
+                  unit="%"
+                  onChange={(v) => updateVideoOverlay(pip.id, { y: v })}
+                />
+                <ScrubInput
+                  label="Tam"
+                  value={pip.scale}
+                  min={10}
+                  max={100}
+                  unit="%"
+                  onChange={(v) => updateVideoOverlay(pip.id, { scale: v })}
+                />
+                <ScrubInput
+                  label="Opac"
+                  value={Math.round(pip.opacity * 100)}
+                  min={10}
+                  max={100}
+                  step={5}
+                  unit="%"
+                  onChange={(v) => updateVideoOverlay(pip.id, { opacity: v / 100 })}
+                />
+              </div>
+            </AccordionSection>
+
+            <AccordionSection title="Pantalla Verde (Chroma Key)" defaultOpen={true}>
+              <button
+                onClick={() => updateVideoOverlay(pip.id, { chromaKey: !pip.chromaKey }, true)}
+                className={`w-full text-xs py-1.5 rounded-md border cursor-pointer transition ${
+                  pip.chromaKey
+                    ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-200 font-semibold"
+                    : "bg-zinc-900 border-zinc-800 text-zinc-300"
+                }`}
+              >
+                {pip.chromaKey ? "Chroma Key: ACTIVO (en render)" : "Activar Pantalla Verde"}
+              </button>
+
+              {pip.chromaKey && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs text-zinc-400">
+                    <span>Color a quitar</span>
+                    <input
+                      type="color"
+                      value={pip.chromaColor}
+                      onChange={(e) =>
+                        updateVideoOverlay(pip.id, { chromaColor: e.target.value })
+                      }
+                      className="w-8 h-6 bg-transparent cursor-pointer"
+                    />
+                  </div>
+                  <ScrubInput
+                    label="Toler."
+                    value={Math.round(pip.chromaSimilarity * 100)}
+                    min={5}
+                    max={60}
+                    step={2}
+                    unit="%"
+                    onChange={(v) =>
+                      updateVideoOverlay(pip.id, { chromaSimilarity: v / 100 })
+                    }
+                  />
+                </div>
+              )}
+            </AccordionSection>
+
+            <AccordionSection title="Tiempo y Audio" defaultOpen={true}>
+              <ScrubInput
+                label="Posición"
+                value={pip.timelineStart}
+                min={0}
+                max={3600}
+                step={0.1}
+                precision={1}
+                unit="s"
+                onChange={(v) => updateVideoOverlay(pip.id, { timelineStart: v })}
+              />
+              <div className="grid grid-cols-2 gap-1.5">
+                <ScrubInput
+                  label="In"
+                  value={pip.sourceStart}
+                  min={0}
+                  max={Math.max(0, pip.sourceEnd - 0.1)}
+                  step={0.1}
+                  precision={1}
+                  unit="s"
+                  onChange={(v) => updateVideoOverlay(pip.id, { sourceStart: v })}
+                />
+                <ScrubInput
+                  label="Out"
+                  value={pip.sourceEnd}
+                  min={pip.sourceStart + 0.1}
+                  max={pip.sourceDuration}
+                  step={0.1}
+                  precision={1}
+                  unit="s"
+                  onChange={(v) => updateVideoOverlay(pip.id, { sourceEnd: v })}
+                />
+              </div>
+
+              <button
+                onClick={() => updateVideoOverlay(pip.id, { muted: !pip.muted }, true)}
+                className={`w-full text-xs py-1.5 rounded-md border cursor-pointer ${
+                  pip.muted
+                    ? "bg-rose-500/20 border-rose-500/40 text-rose-300"
+                    : "bg-zinc-900 border-zinc-800 text-zinc-200"
+                }`}
+              >
+                {pip.muted ? "Audio V2: Silenciado" : `Audio V2: ${Math.round(pip.volume * 100)}%`}
+              </button>
+
+              <button
+                onClick={() => deleteVideoOverlay(pip.id)}
+                className="w-full inline-flex items-center justify-center gap-1.5 text-xs bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 py-1.5 rounded-md text-rose-300 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Eliminar clip V2
+              </button>
             </AccordionSection>
           </>
         ) : audio ? (
@@ -637,7 +1008,7 @@ export function Inspector() {
             </AccordionSection>
 
             <AccordionSection
-              title="Volumen y Fades"
+              title="Volumen, Fades y Mejora de Voz"
               icon={<Volume2 className="w-3.5 h-3.5 text-emerald-400" />}
               defaultOpen={true}
             >
@@ -687,6 +1058,20 @@ export function Inspector() {
                   Boost 150%
                 </button>
               </div>
+
+              <button
+                onClick={() =>
+                  updateAudioClip(audio.id, { voiceEnhance: !audio.voiceEnhance }, true)
+                }
+                className={`w-full inline-flex items-center justify-center gap-1.5 text-[11px] py-1.5 rounded-md border transition cursor-pointer ${
+                  audio.voiceEnhance
+                    ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-200 font-semibold"
+                    : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800"
+                }`}
+              >
+                <Mic className="w-3.5 h-3.5" />
+                {audio.voiceEnhance ? "Limpieza de Voz: ACTIVA" : "Activar Limpieza de Voz"}
+              </button>
 
               <div className="grid grid-cols-2 gap-1.5">
                 <ScrubInput
@@ -739,47 +1124,40 @@ export function Inspector() {
               icon={<ImageIcon className="w-3.5 h-3.5 text-fuchsia-400" />}
               defaultOpen={true}
             >
-              {/* Barra de alineación estilo Figma */}
               <div className="grid grid-cols-6 gap-1 bg-zinc-900 p-1 rounded-lg border border-zinc-800">
                 <button
                   onClick={() => updateImageOverlay(image.id, { x: 14 }, true)}
                   className="p-1.5 rounded hover:bg-zinc-800 text-zinc-300 flex justify-center cursor-pointer"
-                  title="Alinear izquierda"
                 >
                   <AlignStartVertical className="w-3.5 h-3.5" />
                 </button>
                 <button
                   onClick={() => updateImageOverlay(image.id, { x: 50 }, true)}
                   className="p-1.5 rounded hover:bg-zinc-800 text-zinc-300 flex justify-center cursor-pointer"
-                  title="Centrar horizontal"
                 >
                   <AlignCenterVertical className="w-3.5 h-3.5" />
                 </button>
                 <button
                   onClick={() => updateImageOverlay(image.id, { x: 86 }, true)}
                   className="p-1.5 rounded hover:bg-zinc-800 text-zinc-300 flex justify-center cursor-pointer"
-                  title="Alinear derecha"
                 >
                   <AlignEndVertical className="w-3.5 h-3.5" />
                 </button>
                 <button
                   onClick={() => updateImageOverlay(image.id, { y: 14 }, true)}
                   className="p-1.5 rounded hover:bg-zinc-800 text-zinc-300 flex justify-center cursor-pointer"
-                  title="Alinear arriba"
                 >
                   <AlignStartHorizontal className="w-3.5 h-3.5" />
                 </button>
                 <button
                   onClick={() => updateImageOverlay(image.id, { y: 50 }, true)}
                   className="p-1.5 rounded hover:bg-zinc-800 text-zinc-300 flex justify-center cursor-pointer"
-                  title="Centrar vertical"
                 >
                   <AlignCenterHorizontal className="w-3.5 h-3.5" />
                 </button>
                 <button
                   onClick={() => updateImageOverlay(image.id, { y: 86 }, true)}
                   className="p-1.5 rounded hover:bg-zinc-800 text-zinc-300 flex justify-center cursor-pointer"
-                  title="Alinear abajo"
                 >
                   <AlignEndHorizontal className="w-3.5 h-3.5" />
                 </button>
@@ -910,7 +1288,6 @@ export function Inspector() {
                 ))}
               </div>
 
-              {/* Paleta rápida de colores (Swatches estilo Figma) */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[11px] text-zinc-400">
                   <span>Color</span>
@@ -932,7 +1309,6 @@ export function Inspector() {
                           : "border-zinc-700"
                       }`}
                       style={{ backgroundColor: hex }}
-                      title={hex}
                     />
                   ))}
                 </div>
@@ -964,28 +1340,24 @@ export function Inspector() {
                 <button
                   onClick={() => updateOverlay(overlay.id, { x: 20 }, true)}
                   className="p-1.5 rounded hover:bg-zinc-800 text-zinc-300 flex justify-center cursor-pointer"
-                  title="Izquierda"
                 >
                   <AlignStartVertical className="w-3.5 h-3.5" />
                 </button>
                 <button
                   onClick={() => updateOverlay(overlay.id, { x: 50 }, true)}
                   className="p-1.5 rounded hover:bg-zinc-800 text-zinc-300 flex justify-center cursor-pointer"
-                  title="Centrar horizontal"
                 >
                   <AlignCenterVertical className="w-3.5 h-3.5" />
                 </button>
                 <button
                   onClick={() => updateOverlay(overlay.id, { x: 80 }, true)}
                   className="p-1.5 rounded hover:bg-zinc-800 text-zinc-300 flex justify-center cursor-pointer"
-                  title="Derecha"
                 >
                   <AlignEndVertical className="w-3.5 h-3.5" />
                 </button>
                 <button
                   onClick={() => updateOverlay(overlay.id, { y: 14, position: "top" }, true)}
                   className="p-1.5 rounded hover:bg-zinc-800 text-zinc-300 flex justify-center cursor-pointer"
-                  title="Arriba"
                 >
                   <AlignStartHorizontal className="w-3.5 h-3.5" />
                 </button>
@@ -994,7 +1366,6 @@ export function Inspector() {
                     updateOverlay(overlay.id, { y: 50, position: "center" }, true)
                   }
                   className="p-1.5 rounded hover:bg-zinc-800 text-zinc-300 flex justify-center cursor-pointer"
-                  title="Centro vertical"
                 >
                   <AlignCenterHorizontal className="w-3.5 h-3.5" />
                 </button>
@@ -1003,7 +1374,6 @@ export function Inspector() {
                     updateOverlay(overlay.id, { y: 84, position: "bottom" }, true)
                   }
                   className="p-1.5 rounded hover:bg-zinc-800 text-zinc-300 flex justify-center cursor-pointer"
-                  title="Abajo"
                 >
                   <AlignEndHorizontal className="w-3.5 h-3.5" />
                 </button>
@@ -1087,12 +1457,8 @@ export function Inspector() {
             <Sliders className="w-7 h-7 mx-auto opacity-30" />
             <p className="text-zinc-300 font-medium">Ningún elemento seleccionado</p>
             <p>
-              Haz clic en un clip de video, audio, imagen o texto (en el lienzo o en el
-              timeline) para ajustar sus propiedades estilo Figma.
-            </p>
-            <p className="text-[11px] text-zinc-500 pt-1">
-              Tip: Arrastra sobre etiquetas como <code>X</code>, <code>Y</code> o{" "}
-              <code>Zoom</code> para ajustar con precisión.
+              Haz clic en cualquier clip (V1, V2 B-Roll, Audio, Imagen o Texto) para usar
+              Subtítulos IA, Quitar Silencios, Keyframes, Chroma Key y Recorte.
             </p>
           </div>
         )}

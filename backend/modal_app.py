@@ -1,8 +1,11 @@
-"""Backend serverless de video en Modal.com (GPU T4 bajo demanda + API ligera en CPU).
+"""Backend serverless Pro de video en Modal.com.
 
-Despliegue:
-    cd backend
-    modal deploy modal_app.py
+Incluye:
+- Renderizado FFmpeg (V1, V2 PiP + Chroma Key, A1/A2, Voice Enhance, I1, T1, MP4/MP3)
+- Generación de proxies ligeros 480p con caché en Volume
+- Subtítulos automáticos con IA (faster-whisper)
+- Detección automática de silencios (Auto-Jumpcut)
+- Sincronización nativa con Google Drive
 """
 
 from __future__ import annotations
@@ -18,7 +21,6 @@ import modal
 
 APP_NAME = "mi-editor-video"
 SECRET_NAME = "mi-editor-secrets"
-# Usa GPU="T4" si agregas método de pago en Modal; por defecto usa 4 vCPU + 8 GB RAM sin tarjeta
 WORKER_GPU = os.environ.get("MODAL_GPU") or None
 
 app = modal.App(APP_NAME)
@@ -38,12 +40,13 @@ cpu_image = (
     .add_local_python_source("drive_client", "ffmpeg_engine")
 )
 
-gpu_image = (
+worker_image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("ffmpeg", "fonts-dejavu-core")
     .pip_install(
         "google-api-python-client>=2.150.0",
         "google-auth>=2.35.0",
+        "faster-whisper>=1.1.0",
     )
     .add_local_python_source("drive_client", "ffmpeg_engine")
 )
@@ -57,7 +60,7 @@ def _update_job(job_id: str, **fields: Any) -> None:
 
 
 @app.function(
-    image=gpu_image,
+    image=worker_image,
     gpu=WORKER_GPU,
     cpu=4.0,
     memory=8192,
@@ -66,7 +69,6 @@ def _update_job(job_id: str, **fields: Any) -> None:
     volumes={"/cache": proxy_volume},
 )
 def generate_proxy_task(job_id: str, source_file_id: str, source_name: str) -> None:
-    """Descarga el original de Drive, genera un proxy 480p con GPU y lo guarda."""
     import json
     from drive_client import DriveClient
     from ffmpeg_engine import create_proxy
@@ -84,7 +86,7 @@ def generate_proxy_task(job_id: str, source_file_id: str, source_name: str) -> N
             _update_job(job_id, progress=25, message=f"Descargando {source_name}...")
             drive.download_file(source_file_id, local_src)
 
-            _update_job(job_id, progress=50, message="Generando proxy ligero con GPU...")
+            _update_job(job_id, progress=50, message="Generando proxy ligero 480p...")
             meta = create_proxy(local_src, local_proxy)
 
             _update_job(job_id, progress=80, message="Subiendo proxy a Google Drive...")
@@ -117,7 +119,7 @@ def generate_proxy_task(job_id: str, source_file_id: str, source_name: str) -> N
 
 
 @app.function(
-    image=gpu_image,
+    image=worker_image,
     gpu=WORKER_GPU,
     cpu=4.0,
     memory=8192,
@@ -125,7 +127,6 @@ def generate_proxy_task(job_id: str, source_file_id: str, source_name: str) -> N
     secrets=[app_secret],
 )
 def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
-    """Renderiza el timeline JSON (video + audio + textos) sobre los ORIGINALES con GPU."""
     from drive_client import DriveClient
     from ffmpeg_engine import render_timeline
 
@@ -135,9 +136,12 @@ def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
         folders = drive.ensure_workspace()
 
         clips = timeline.get("clips", [])
+        overlay_videos = timeline.get("overlayVideos", [])
         audio_clips = timeline.get("audioClips", [])
         image_overlays = timeline.get("imageOverlays", [])
-        unique_ids = list({c["sourceId"] for c in [*clips, *audio_clips, *image_overlays]})
+        unique_ids = list(
+            {c["sourceId"] for c in [*clips, *overlay_videos, *audio_clips, *image_overlays]}
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             source_paths: dict[str, str] = {}
@@ -155,7 +159,10 @@ def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
             project_name = str(timeline.get("projectName", "video_editado")).strip() or "video_editado"
             safe_name = "".join(c if c.isalnum() or c in "-_ " else "_" for c in project_name).strip()
             timestamp = time.strftime("%Y%m%d_%H%M%S")
-            output_filename = f"{safe_name}_{timestamp}.mp4"
+            export_format = str(timeline.get("exportFormat", "mp4")).lower()
+            ext = "mp3" if export_format == "mp3" else "mp4"
+            mime = "audio/mpeg" if export_format == "mp3" else "video/mp4"
+            output_filename = f"{safe_name}_{timestamp}.{ext}"
             local_output = os.path.join(tmp, output_filename)
 
             def on_progress(pct: int, msg: str) -> None:
@@ -171,13 +178,13 @@ def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
             _update_job(
                 job_id,
                 progress=90,
-                message="Subiendo video final a Google Drive (04_Renderizados)...",
+                message="Subiendo archivo final a Google Drive (04_Renderizados)...",
             )
             uploaded = drive.upload_file(
                 local_output,
                 filename=output_filename,
                 folder_id=folders["renders"],
-                mime_type="video/mp4",
+                mime_type=mime,
                 overwrite=False,
             )
 
@@ -185,7 +192,7 @@ def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
                 job_id,
                 status="done",
                 progress=100,
-                message="¡Render completado y guardado en tu Google Drive!",
+                message="¡Exportación completada y guardada en tu Google Drive!",
                 outputName=uploaded["name"],
                 driveFileId=uploaded["id"],
                 driveUrl=uploaded.get("webViewLink"),
@@ -193,6 +200,131 @@ def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
             )
     except Exception as exc:
         _update_job(job_id, status="error", progress=0, message=str(exc))
+
+
+@app.function(
+    image=worker_image,
+    gpu=WORKER_GPU,
+    cpu=4.0,
+    memory=8192,
+    timeout=900,
+    secrets=[app_secret],
+    volumes={"/cache": proxy_volume},
+)
+def transcribe_clip_task(
+    job_id: str,
+    source_file_id: str,
+    source_start: float,
+    source_end: float,
+    timeline_offset: float,
+    language: str = "es",
+) -> None:
+    """Transcribe audio con faster-whisper (modelo 'base' cacheado en Volume) y devuelve subtítulos."""
+    import subprocess
+    from faster_whisper import WhisperModel
+    from drive_client import DriveClient
+
+    try:
+        _update_job(job_id, status="running", progress=10, message="Descargando audio desde Drive...")
+        drive = DriveClient()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_path = os.path.join(tmp, "source.bin")
+            wav_path = os.path.join(tmp, "audio.wav")
+            drive.download_file(source_file_id, src_path)
+
+            _update_job(job_id, progress=30, message="Extrayendo pista de voz (16 kHz)...")
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-ss",
+                f"{max(0.0, source_start):.3f}",
+                "-to",
+                f"{max(source_start + 0.1, source_end):.3f}",
+                "-i",
+                src_path,
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                wav_path,
+            ]
+            subprocess.run(cmd, check=True)
+
+            _update_job(job_id, progress=50, message="Transcribiendo con IA (Whisper)...")
+            whisper_dir = "/cache/whisper"
+            os.makedirs(whisper_dir, exist_ok=True)
+            device = "cuda" if WORKER_GPU else "cpu"
+            compute = "float16" if WORKER_GPU else "int8"
+            model = WhisperModel(
+                "base",
+                device=device,
+                compute_type=compute,
+                download_root=whisper_dir,
+            )
+            proxy_volume.commit()
+
+            segments_iter, info = model.transcribe(
+                wav_path,
+                language=None if language == "auto" else language,
+                vad_filter=True,
+                beam_size=3,
+            )
+
+            subtitles: list[dict[str, Any]] = []
+            for seg in segments_iter:
+                txt = seg.text.strip()
+                if not txt:
+                    continue
+                subtitles.append(
+                    {
+                        "text": txt,
+                        "startTime": round(timeline_offset + seg.start, 2),
+                        "endTime": round(timeline_offset + max(seg.end, seg.start + 0.4), 2),
+                    }
+                )
+
+            _update_job(
+                job_id,
+                status="done",
+                progress=100,
+                message=f"¡{len(subtitles)} subtítulos generados ({info.language})!",
+                subtitles=subtitles,
+            )
+    except Exception as exc:
+        _update_job(job_id, status="error", progress=0, message=str(exc))
+
+
+@app.function(
+    image=worker_image,
+    cpu=2.0,
+    memory=4096,
+    timeout=300,
+    secrets=[app_secret],
+)
+def detect_silences_task(
+    source_file_id: str,
+    source_start: float,
+    source_end: float,
+    noise_db: float = -32.0,
+    min_silence_dur: float = 0.45,
+) -> list[dict[str, float]]:
+    from drive_client import DriveClient
+    from ffmpeg_engine import detect_speech_segments
+
+    drive = DriveClient()
+    with tempfile.TemporaryDirectory() as tmp:
+        local_src = os.path.join(tmp, "src.bin")
+        drive.download_file(source_file_id, local_src)
+        return detect_speech_segments(
+            local_src,
+            start_sec=source_start,
+            end_sec=source_end,
+            noise_db=noise_db,
+            min_silence_dur=min_silence_dur,
+        )
 
 
 @app.function(
@@ -212,7 +344,7 @@ def web_api():
 
     from drive_client import DriveClient
 
-    api = FastAPI(title="Mi Editor de Video API", version="1.1.0")
+    api = FastAPI(title="Mi Editor de Video API", version="2.0.0")
     api.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -240,9 +372,23 @@ def web_api():
         name: str
         timeline: dict[str, Any]
 
+    class TranscribeRequest(BaseModel):
+        sourceId: str
+        sourceStart: float = 0.0
+        sourceEnd: float
+        timelineOffset: float = 0.0
+        language: str = "es"
+
+    class SilenceRequest(BaseModel):
+        sourceId: str
+        sourceStart: float = 0.0
+        sourceEnd: float
+        noiseDb: float = -32.0
+        minSilenceDur: float = 0.45
+
     @api.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"ok": True, "service": APP_NAME}
+        return {"ok": True, "service": APP_NAME, "version": "2.0.0"}
 
     @api.get("/api/drive/files", dependencies=[Depends(verify_secret)])
     def list_drive_files() -> dict[str, Any]:
@@ -251,7 +397,6 @@ def web_api():
 
     @api.post("/api/drive/upload", dependencies=[Depends(verify_secret)])
     async def upload_media_to_drive(file: UploadFile = File(...)) -> dict[str, Any]:
-        """Sube un video, audio o imagen arrastrado directo a 01_Originales y lanza proxy."""
         drive = DriveClient()
         folders = drive.ensure_workspace()
         filename = file.filename or f"media_{uuid.uuid4().hex[:6]}.mp4"
@@ -270,7 +415,6 @@ def web_api():
                 overwrite=False,
             )
 
-            # Imágenes no necesitan proxy FFmpeg: se cachean directo para vista previa inmediata
             if mime_type.startswith("image/"):
                 cache_dir = Path("/cache/proxies")
                 cache_dir.mkdir(parents=True, exist_ok=True)
@@ -304,9 +448,40 @@ def web_api():
         generate_proxy_task.spawn(job_id, req.sourceId, req.sourceName)
         return {"jobId": job_id}
 
+    @api.post("/api/transcribe", dependencies=[Depends(verify_secret)])
+    def start_transcribe(req: TranscribeRequest) -> dict[str, Any]:
+        job_id = f"sub_{uuid.uuid4().hex[:10]}"
+        _update_job(
+            job_id,
+            id=job_id,
+            type="transcribe",
+            status="queued",
+            progress=0,
+            message="Iniciando transcripción IA (Whisper)...",
+        )
+        transcribe_clip_task.spawn(
+            job_id,
+            req.sourceId,
+            req.sourceStart,
+            req.sourceEnd,
+            req.timelineOffset,
+            req.language,
+        )
+        return {"jobId": job_id}
+
+    @api.post("/api/analyze/silences", dependencies=[Depends(verify_secret)])
+    def analyze_silences(req: SilenceRequest) -> dict[str, Any]:
+        segments = detect_silences_task.remote(
+            req.sourceId,
+            req.sourceStart,
+            req.sourceEnd,
+            req.noiseDb,
+            req.minSilenceDur,
+        )
+        return {"segments": segments}
+
     @api.get("/api/proxy-stream/{proxy_file_id}", dependencies=[Depends(verify_secret)])
     def stream_proxy(proxy_file_id: str, request: Request):
-        """Sirve el proxy ligero o imagen con soporte HTTP Range (206) para scrub fluido."""
         proxy_volume.reload()
         cache_dir = Path("/cache/proxies")
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -386,7 +561,8 @@ def web_api():
 
     @api.post("/api/render", dependencies=[Depends(verify_secret)])
     def start_render(timeline: dict[str, Any]) -> dict[str, Any]:
-        if not timeline.get("clips"):
+        export_format = str(timeline.get("exportFormat", "mp4")).lower()
+        if export_format != "mp3" and not timeline.get("clips"):
             raise HTTPException(status_code=400, detail="Agrega al menos un clip de video al timeline.")
         job_id = f"render_{uuid.uuid4().hex[:10]}"
         _update_job(
@@ -395,7 +571,7 @@ def web_api():
             type="render",
             status="queued",
             progress=0,
-            message="Iniciando GPU NVIDIA T4...",
+            message="Iniciando render en la nube...",
         )
         render_timeline_task.spawn(job_id, timeline)
         return {"jobId": job_id}

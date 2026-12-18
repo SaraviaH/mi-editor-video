@@ -56,14 +56,16 @@ export interface TimelineClip {
   cropBottom: number; // 0 .. 45
   cropLeft: number; // 0 .. 45
   cropRight: number; // 0 .. 45
-  // Transformación
+  // Transformación & Keyframes
   fitMode: FitMode;
-  scale: number; // 0.5 .. 3.0
+  scale: number; // 0.5 .. 3.0 (inicio)
+  zoomEnd: number; // 0.5 .. 3.0 (fin -> animación Ken Burns si difiere de scale)
   posX: number; // -50 .. 50 (%)
   posY: number; // -50 .. 50 (%)
   rotation: number; // 0, 90, 180, 270
   flipH: boolean;
   flipV: boolean;
+  voiceEnhance: boolean;
   // Color & Efectos
   filterPreset: FilterPresetId;
   brightness: number; // -0.5 .. 0.5
@@ -97,7 +99,30 @@ export interface AudioClip {
   muted: boolean;
   fadeIn: number;
   fadeOut: number;
+  voiceEnhance: boolean;
   extractedFromVideo?: boolean;
+}
+
+export interface VideoOverlayClip {
+  id: string;
+  sourceId: string;
+  name: string;
+  origin: "drive" | "local";
+  previewUrl: string;
+  thumbnailUrl?: string;
+  sourceDuration: number;
+  sourceStart: number;
+  sourceEnd: number;
+  timelineStart: number;
+  x: number; // 0 .. 100 (%)
+  y: number; // 0 .. 100 (%)
+  scale: number; // 10 .. 100 (% ancho)
+  opacity: number; // 0.1 .. 1.0
+  volume: number; // 0 .. 2
+  muted: boolean;
+  chromaKey: boolean;
+  chromaColor: string;
+  chromaSimilarity: number; // 0.05 .. 0.6
 }
 
 export interface ImageOverlay {
@@ -147,6 +172,8 @@ export interface TimelineProjectPayload {
   projectName: string;
   aspectRatio: AspectRatio;
   fps: number;
+  exportFormat?: "mp4" | "mp3";
+  exportQuality?: "720p" | "1080p";
   clips: Array<{
     id: string;
     sourceId: string;
@@ -155,6 +182,7 @@ export interface TimelineProjectPayload {
     sourceEnd: number;
     volume: number;
     muted: boolean;
+    voiceEnhance: boolean;
     speed: number;
     reverse: boolean;
     cropTop: number;
@@ -163,6 +191,7 @@ export interface TimelineProjectPayload {
     cropRight: number;
     fitMode: FitMode;
     scale: number;
+    zoomEnd: number;
     posX: number;
     posY: number;
     rotation: number;
@@ -180,6 +209,23 @@ export interface TimelineProjectPayload {
     transitionOut: "none" | "fade";
     transitionDuration: number;
   }>;
+  overlayVideos: Array<{
+    id: string;
+    sourceId: string;
+    name: string;
+    timelineStart: number;
+    sourceStart: number;
+    sourceEnd: number;
+    x: number;
+    y: number;
+    scale: number;
+    opacity: number;
+    volume: number;
+    muted: boolean;
+    chromaKey: boolean;
+    chromaColor: string;
+    chromaSimilarity: number;
+  }>;
   audioClips: Array<{
     id: string;
     track: AudioTrackId;
@@ -190,6 +236,7 @@ export interface TimelineProjectPayload {
     sourceEnd: number;
     volume: number;
     muted: boolean;
+    voiceEnhance: boolean;
     fadeIn: number;
     fadeOut: number;
   }>;
@@ -220,7 +267,7 @@ export interface TimelineProjectPayload {
 
 export interface CloudJobStatus {
   id: string;
-  type: "proxy" | "render";
+  type: "proxy" | "render" | "transcribe";
   status: "queued" | "running" | "done" | "error";
   progress: number;
   message: string;
@@ -228,6 +275,7 @@ export interface CloudJobStatus {
   driveUrl?: string;
   driveFileId?: string;
   outputName?: string;
+  subtitles?: Array<{ text: string; startTime: number; endTime: number }>;
   meta?: Record<string, unknown>;
 }
 

@@ -287,3 +287,75 @@ export async function createLocalAssetFromFile(file: File): Promise<MediaAsset |
     duration: audioMeta.duration,
   };
 }
+
+/**
+ * Detecta tramos hablados localmente usando Web Audio API (sin subir nada),
+ * devolviendo los segmentos [start, end] dentro del clip sin silencios largos.
+ */
+export async function detectSpeechSegmentsLocally(
+  blob: Blob,
+  clipStart: number,
+  clipEnd: number,
+  threshold = 0.022,
+  minSilenceSec = 0.45,
+  padding = 0.08
+): Promise<Array<{ start: number; end: number }>> {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const ctx = new AudioCtx();
+  try {
+    const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
+    const data = buf.getChannelData(0);
+    const sr = buf.sampleRate;
+    const winSec = 0.05;
+    const winSamples = Math.max(1, Math.floor(sr * winSec));
+
+    const startIdx = Math.max(0, Math.floor(clipStart * sr));
+    const endIdx = Math.min(data.length, Math.floor(clipEnd * sr));
+
+    const silentWindows: Array<{ s: number; e: number }> = [];
+    let silenceStart: number | null = null;
+
+    for (let i = startIdx; i < endIdx; i += winSamples) {
+      let peak = 0;
+      const lim = Math.min(endIdx, i + winSamples);
+      for (let j = i; j < lim; j += 8) {
+        const v = Math.abs(data[j]);
+        if (v > peak) peak = v;
+      }
+      const t = i / sr;
+      if (peak < threshold) {
+        if (silenceStart === null) silenceStart = t;
+      } else {
+        if (silenceStart !== null && t - silenceStart >= minSilenceSec) {
+          silentWindows.push({ s: silenceStart, e: t });
+        }
+        silenceStart = null;
+      }
+    }
+    if (silenceStart !== null && clipEnd - silenceStart >= minSilenceSec) {
+      silentWindows.push({ s: silenceStart, e: clipEnd });
+    }
+
+    const speech: Array<{ start: number; end: number }> = [];
+    let cursor = clipStart;
+    for (const sw of silentWindows) {
+      const s = Math.max(clipStart, cursor - padding);
+      const e = Math.min(clipEnd, sw.s + padding);
+      if (e - s >= 0.2) {
+        speech.push({ start: Number(s.toFixed(3)), end: Number(e.toFixed(3)) });
+      }
+      cursor = Math.max(cursor, sw.e);
+    }
+    if (clipEnd - cursor >= 0.2) {
+      speech.push({
+        start: Number(Math.max(clipStart, cursor - padding).toFixed(3)),
+        end: Number(clipEnd.toFixed(3)),
+      });
+    }
+    return speech;
+  } finally {
+    await ctx.close();
+  }
+}

@@ -17,6 +17,7 @@ import {
   getAudioClipDuration,
   getClipAtTimelineTime,
   getTotalTimelineDuration,
+  getVideoOverlayDuration,
   useEditorStore,
 } from "../store/useEditorStore";
 
@@ -32,6 +33,7 @@ function formatSMPTE(sec: number, fps = 30): string {
 export function VideoPreview() {
   const {
     clips,
+    overlayVideos,
     audioClips,
     imageOverlays,
     overlays,
@@ -40,11 +42,13 @@ export function VideoPreview() {
     fps,
     currentTime,
     isPlaying,
+    playbackSpeed,
     showSafeArea,
     masterVolume,
     rightPanelOpen,
     selectedOverlayId,
     selectedImageId,
+    selectedVideoOverlayId,
     setCurrentTime,
     setIsPlaying,
     setShowSafeArea,
@@ -52,16 +56,20 @@ export function VideoPreview() {
     toggleRightPanel,
     selectOverlay,
     selectImage,
+    selectVideoOverlay,
     updateOverlay,
     updateImageOverlay,
+    updateVideoOverlay,
     addFreezeFrame,
     togglePlay,
   } = useEditorStore();
 
   const videoRef = useRef<HTMLVideoElement>(null);
+  const pipVideoRef = useRef<HTMLVideoElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const audioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   const activeUrlRef = useRef<string>("");
+  const activePipUrlRef = useRef<string>("");
   const lastFrameTsRef = useRef<number | null>(null);
 
   const [snapFeedback, setSnapFeedback] = useState<string | null>(null);
@@ -71,13 +79,26 @@ export function VideoPreview() {
   });
 
   const totalDuration = useMemo(
-    () => getTotalTimelineDuration(clips, audioClips, overlays, imageOverlays),
-    [clips, audioClips, overlays, imageOverlays]
+    () =>
+      getTotalTimelineDuration(clips, audioClips, overlays, imageOverlays, overlayVideos),
+    [clips, audioClips, overlays, imageOverlays, overlayVideos]
   );
   const activeHit = useMemo(
     () => getClipAtTimelineTime(clips, currentTime),
     [clips, currentTime]
   );
+  const activePip = useMemo(() => {
+    if (tracks.V2.hidden) return null;
+    for (const v of overlayVideos) {
+      const dur = getVideoOverlayDuration(v);
+      const offset = currentTime - v.timelineStart;
+      if (offset >= 0 && offset <= dur) {
+        return { clip: v, sourceTime: v.sourceStart + offset };
+      }
+    }
+    return null;
+  }, [overlayVideos, currentTime, tracks.V2.hidden]);
+
   const activeImages = useMemo(
     () =>
       tracks.I1.hidden
@@ -97,7 +118,7 @@ export function VideoPreview() {
     [overlays, currentTime, tracks.T1.hidden]
   );
 
-  // Sincronizar <video>
+  // Sincronizar V1
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !activeHit) {
@@ -112,11 +133,12 @@ export function VideoPreview() {
       video.load();
     }
 
-    video.playbackRate = clip.reverse ? 1 : clip.speed || 1;
+    const rate = clip.reverse ? 1 : Math.min(4, (clip.speed || 1) * playbackSpeed);
+    video.playbackRate = rate;
     video.muted = clip.muted || tracks.V1.muted || masterVolume === 0 || clip.reverse;
     video.volume = Math.min(1, Math.max(0, clip.volume * masterVolume));
 
-    const tolerance = clip.reverse ? 0.04 : isPlaying ? 0.25 : 0.05;
+    const tolerance = clip.reverse ? 0.04 : isPlaying ? 0.28 : 0.05;
     if (Math.abs(video.currentTime - sourceTime) > tolerance) {
       if (video.readyState >= 1) {
         video.currentTime = sourceTime;
@@ -134,9 +156,37 @@ export function VideoPreview() {
     } else if ((!isPlaying || clip.reverse) && !video.paused) {
       video.pause();
     }
-  }, [activeHit, isPlaying, tracks.V1.muted, masterVolume]);
+  }, [activeHit, isPlaying, playbackSpeed, tracks.V1.muted, masterVolume]);
 
-  // Sincronizar pistas de audio A1 / A2
+  // Sincronizar V2 (B-Roll / Picture-in-Picture)
+  useEffect(() => {
+    const pip = pipVideoRef.current;
+    if (!pip || !activePip) {
+      if (pip && !pip.paused) pip.pause();
+      return;
+    }
+
+    const { clip, sourceTime } = activePip;
+    if (activePipUrlRef.current !== clip.previewUrl) {
+      activePipUrlRef.current = clip.previewUrl;
+      pip.src = clip.previewUrl;
+      pip.load();
+    }
+
+    pip.playbackRate = playbackSpeed;
+    pip.muted = clip.muted || tracks.V2.muted || masterVolume === 0;
+    pip.volume = Math.min(1, Math.max(0, clip.volume * masterVolume));
+
+    if (Math.abs(pip.currentTime - sourceTime) > (isPlaying ? 0.28 : 0.06)) {
+      if (pip.readyState >= 1) {
+        pip.currentTime = sourceTime;
+      }
+    }
+    if (isPlaying && pip.paused) pip.play().catch(() => {});
+    else if (!isPlaying && !pip.paused) pip.pause();
+  }, [activePip, isPlaying, playbackSpeed, tracks.V2.muted, masterVolume]);
+
+  // Sincronizar A1 / A2
   useEffect(() => {
     const map = audioElsRef.current;
     const validIds = new Set(audioClips.map((a) => a.id));
@@ -177,11 +227,12 @@ export function VideoPreview() {
         fadeGain = Math.min(fadeGain, (dur - offset) / aclip.fadeOut);
       }
 
+      el.playbackRate = playbackSpeed;
       el.muted = false;
       el.volume = Math.min(1, Math.max(0, aclip.volume * fadeGain * masterVolume));
 
       const targetSrcTime = aclip.sourceStart + offset;
-      if (Math.abs(el.currentTime - targetSrcTime) > 0.25 && el.readyState >= 1) {
+      if (Math.abs(el.currentTime - targetSrcTime) > 0.28 && el.readyState >= 1) {
         el.currentTime = targetSrcTime;
       }
       if (el.paused) {
@@ -189,7 +240,7 @@ export function VideoPreview() {
         el.play().catch(() => {});
       }
     }
-  }, [audioClips, currentTime, isPlaying, tracks, masterVolume]);
+  }, [audioClips, currentTime, isPlaying, playbackSpeed, tracks, masterVolume]);
 
   useEffect(() => {
     const map = audioElsRef.current;
@@ -211,7 +262,7 @@ export function VideoPreview() {
     let rafId = 0;
     const tick = (ts: number) => {
       if (lastFrameTsRef.current === null) lastFrameTsRef.current = ts;
-      const deltaSec = (ts - lastFrameTsRef.current) / 1000;
+      const deltaSec = ((ts - lastFrameTsRef.current) / 1000) * useEditorStore.getState().playbackSpeed;
       lastFrameTsRef.current = ts;
 
       const state = useEditorStore.getState();
@@ -219,7 +270,8 @@ export function VideoPreview() {
         state.clips,
         state.audioClips,
         state.overlays,
-        state.imageOverlays
+        state.imageOverlays,
+        state.overlayVideos
       );
       const next = state.currentTime + deltaSec;
       if (next >= total) {
@@ -234,10 +286,10 @@ export function VideoPreview() {
     return () => cancelAnimationFrame(rafId);
   }, [isPlaying]);
 
-  // Arrastre directo sobre el lienzo (estilo Figma con imán al centro 50%)
+  // Arrastre directo sobre el lienzo (Texto, Imagen I1 o Video V2 PiP)
   const startStageDrag = (
     e: React.MouseEvent,
-    type: "text" | "image",
+    type: "text" | "image" | "pip",
     id: string,
     initX: number,
     initY: number
@@ -245,7 +297,8 @@ export function VideoPreview() {
     e.stopPropagation();
     e.preventDefault();
     if (type === "text") selectOverlay(id);
-    else selectImage(id);
+    else if (type === "image") selectImage(id);
+    else selectVideoOverlay(id);
 
     const stage = stageRef.current;
     if (!stage) return;
@@ -267,13 +320,43 @@ export function VideoPreview() {
 
       if (type === "text") {
         updateOverlay(id, { x: Number(nx.toFixed(1)), y: Number(ny.toFixed(1)) });
-      } else {
+      } else if (type === "image") {
         updateImageOverlay(id, { x: Number(nx.toFixed(1)), y: Number(ny.toFixed(1)) });
+      } else {
+        updateVideoOverlay(id, { x: Number(nx.toFixed(1)), y: Number(ny.toFixed(1)) });
       }
     };
 
     const onUp = () => {
       setSnapGuides({ x: false, y: false });
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  // Manija de esquina estilo Figma para redimensionar I1 o V2 directo sobre el lienzo
+  const startStageResize = (
+    e: React.MouseEvent,
+    type: "image" | "pip",
+    id: string,
+    initScale: number
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const stage = stageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    const startClientX = e.clientX;
+
+    const onMove = (ev: MouseEvent) => {
+      const dxPct = ((ev.clientX - startClientX) / rect.width) * 140;
+      const nextScale = Math.round(Math.max(10, Math.min(120, initScale + dxPct)));
+      if (type === "image") updateImageOverlay(id, { scale: nextScale });
+      else updateVideoOverlay(id, { scale: Math.min(100, nextScale) });
+    };
+    const onUp = () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
@@ -322,10 +405,10 @@ export function VideoPreview() {
 
   const frameClass =
     aspectRatio === "9:16"
-      ? "aspect-[9/16] h-full max-h-[350px]"
+      ? "aspect-[9/16] h-full max-h-[340px]"
       : aspectRatio === "1:1"
-        ? "aspect-square h-full max-h-[340px]"
-        : "aspect-video w-full max-w-[680px]";
+        ? "aspect-square h-full max-h-[330px]"
+        : "aspect-video w-full max-w-[660px]";
 
   const fontClass: Record<"sans" | "serif" | "mono", string> = {
     sans: "font-sans",
@@ -333,6 +416,7 @@ export function VideoPreview() {
     mono: "font-mono",
   };
 
+  // Estilos en vivo V1 (con interpolación de Keyframe zoomEnd)
   let videoStyle: React.CSSProperties = {};
   if (activeHit) {
     const { clip, offsetInClip, clipDuration } = activeHit;
@@ -362,8 +446,13 @@ export function VideoPreview() {
       transOpacity = Math.min(transOpacity, pOut);
     }
 
-    const sx = (clip.flipH ? -1 : 1) * clip.scale * transScale;
-    const sy = (clip.flipV ? -1 : 1) * clip.scale * transScale;
+    // Interpolación suave de Keyframe Zoom (scale -> zoomEnd)
+    const clipProgress = clipDuration > 0 ? Math.max(0, Math.min(1, offsetInClip / clipDuration)) : 0;
+    const zoomEnd = clip.zoomEnd ?? clip.scale;
+    const liveScale = clip.scale + (zoomEnd - clip.scale) * clipProgress;
+
+    const sx = (clip.flipH ? -1 : 1) * liveScale * transScale;
+    const sy = (clip.flipV ? -1 : 1) * liveScale * transScale;
     const tx = clip.posX + transX;
     const ty = clip.posY;
 
@@ -388,15 +477,17 @@ export function VideoPreview() {
 
   return (
     <section className="flex-1 flex flex-col bg-[#08080b] min-w-0 min-h-0">
-      {/* Barra superior del monitor con botones rectangulares icono + texto */}
       <div className="h-10 border-b border-zinc-800/80 px-3 flex items-center justify-between text-[11px] shrink-0 gap-2 bg-[#0c0c10]">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="font-bold uppercase tracking-wider text-zinc-300">
-            Lienzo
-          </span>
+          <span className="font-bold uppercase tracking-wider text-zinc-300">Lienzo</span>
           <span className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 font-mono text-[10px] text-cyan-400">
             {aspectRatio} · {fps}fps
           </span>
+          {playbackSpeed > 1 && isPlaying && (
+            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 font-mono text-[10px] text-amber-300">
+              {playbackSpeed}x
+            </span>
+          )}
           {snapFeedback && (
             <span className="text-[10px] text-emerald-300 bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded truncate">
               {snapFeedback}
@@ -409,7 +500,6 @@ export function VideoPreview() {
             onClick={handleFreezeFrame}
             disabled={!activeHit}
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-200 text-[11px] font-medium transition cursor-pointer disabled:opacity-35"
-            title="Congelar el cuadro actual en la pista I1"
           >
             <Snowflake className="w-3.5 h-3.5 text-cyan-400" />
             <span>Congelar</span>
@@ -419,7 +509,6 @@ export function VideoPreview() {
             onClick={handleDownloadSnapshot}
             disabled={!activeHit}
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-200 text-[11px] font-medium transition cursor-pointer disabled:opacity-35"
-            title="Guardar cuadro actual como imagen PNG"
           >
             <Camera className="w-3.5 h-3.5 text-amber-400" />
             <span>Captura PNG</span>
@@ -440,7 +529,6 @@ export function VideoPreview() {
           <button
             onClick={toggleRightPanel}
             className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300 text-[11px] font-medium transition cursor-pointer"
-            title="Mostrar u ocultar Inspector derecho"
           >
             {rightPanelOpen ? (
               <PanelRightClose className="w-3.5 h-3.5 text-zinc-400" />
@@ -452,7 +540,7 @@ export function VideoPreview() {
         </div>
       </div>
 
-      {/* Área del lienzo interactivo */}
+      {/* Lienzo */}
       <div className="flex-1 w-full flex items-center justify-center p-3 min-h-0">
         <div
           ref={stageRef}
@@ -489,7 +577,54 @@ export function VideoPreview() {
             />
           )}
 
-          {/* Guías magnéticas centrales estilo Figma al arrastrar capas */}
+          {/* Video V2 (B-Roll / Picture-in-Picture) arrastrable y redimensionable */}
+          {activePip && (
+            <div
+              onMouseDown={(e) =>
+                startStageDrag(
+                  e,
+                  "pip",
+                  activePip.clip.id,
+                  activePip.clip.x,
+                  activePip.clip.y
+                )
+              }
+              className={`absolute z-20 -translate-x-1/2 -translate-y-1/2 cursor-move rounded-md overflow-hidden shadow-xl ${
+                selectedVideoOverlayId === activePip.clip.id
+                  ? "ring-2 ring-indigo-400"
+                  : "hover:ring-1 hover:ring-white/60"
+              }`}
+              style={{
+                left: `${activePip.clip.x}%`,
+                top: `${activePip.clip.y}%`,
+                width: `${activePip.clip.scale}%`,
+                opacity: activePip.clip.opacity,
+              }}
+              title="Arrastra para mover V2 (B-Roll / PiP)"
+            >
+              <video
+                ref={pipVideoRef}
+                playsInline
+                className="w-full h-auto block pointer-events-none"
+              />
+              {activePip.clip.chromaKey && (
+                <span className="absolute top-1 left-1 text-[9px] bg-emerald-600/90 text-white px-1 rounded pointer-events-none">
+                  Chroma Key
+                </span>
+              )}
+              {selectedVideoOverlayId === activePip.clip.id && (
+                <div
+                  onMouseDown={(e) =>
+                    startStageResize(e, "pip", activePip.clip.id, activePip.clip.scale)
+                  }
+                  className="absolute right-0 bottom-0 w-3.5 h-3.5 bg-indigo-400 border-2 border-zinc-950 rounded-tl cursor-nwse-resize"
+                  title="Arrastra para redimensionar"
+                />
+              )}
+            </div>
+          )}
+
+          {/* Guías magnéticas centrales */}
           {snapGuides.x && (
             <div className="absolute left-1/2 top-0 bottom-0 w-px bg-cyan-400 shadow-[0_0_8px_#22d3ee] pointer-events-none z-40" />
           )}
@@ -497,20 +632,15 @@ export function VideoPreview() {
             <div className="absolute top-1/2 left-0 right-0 h-px bg-cyan-400 shadow-[0_0_8px_#22d3ee] pointer-events-none z-40" />
           )}
 
-          {/* Imágenes / Logos arrastrables directo en el lienzo (I1) */}
+          {/* Imágenes / Logos (I1) con manija de redimensionamiento Figma */}
           {activeImages.map((img) => {
             const isSel = img.id === selectedImageId;
             return (
-              <img
+              <div
                 key={img.id}
-                src={img.previewUrl}
-                alt={img.name}
-                draggable={false}
                 onMouseDown={(e) => startStageDrag(e, "image", img.id, img.x, img.y)}
-                className={`absolute z-20 -translate-x-1/2 -translate-y-1/2 rounded-sm cursor-move transition-shadow ${
-                  isSel
-                    ? "ring-2 ring-cyan-400 shadow-[0_0_0_1px_rgba(34,211,238,0.5)]"
-                    : "hover:ring-1 hover:ring-white/50"
+                className={`absolute z-20 -translate-x-1/2 -translate-y-1/2 cursor-move ${
+                  isSel ? "ring-2 ring-cyan-400" : "hover:ring-1 hover:ring-white/50"
                 }`}
                 style={{
                   left: `${img.x}%`,
@@ -518,12 +648,24 @@ export function VideoPreview() {
                   width: `${img.scale}%`,
                   opacity: img.opacity,
                 }}
-                title="Arrastra para mover sobre el video"
-              />
+              >
+                <img
+                  src={img.previewUrl}
+                  alt={img.name}
+                  draggable={false}
+                  className="w-full h-auto block pointer-events-none rounded-sm"
+                />
+                {isSel && (
+                  <div
+                    onMouseDown={(e) => startStageResize(e, "image", img.id, img.scale)}
+                    className="absolute -right-1.5 -bottom-1.5 w-3.5 h-3.5 bg-cyan-400 border-2 border-zinc-950 rounded-sm cursor-nwse-resize"
+                    title="Arrastra para redimensionar"
+                  />
+                )}
+              </div>
             );
           })}
 
-          {/* Guías de zona segura */}
           {showSafeArea && (
             <div className="absolute inset-0 pointer-events-none z-20">
               <div className="absolute inset-[8%] border border-dashed border-cyan-400/50 rounded-sm" />
@@ -534,7 +676,7 @@ export function VideoPreview() {
             </div>
           )}
 
-          {/* Textos arrastrables directo en el lienzo (T1) */}
+          {/* Textos (T1) */}
           {activeOverlays.map((ov) => {
             const elapsed = currentTime - ov.startTime;
             let animOpacity = 1;
@@ -554,9 +696,7 @@ export function VideoPreview() {
                   startStageDrag(e, "text", ov.id, ov.x ?? 50, ov.y ?? 84)
                 }
                 className={`absolute px-3 py-1.5 rounded font-bold text-center max-w-[88%] whitespace-pre-wrap z-30 cursor-move ${fontClass[ov.fontFamily]} ${
-                  isSel
-                    ? "ring-2 ring-cyan-400"
-                    : "hover:ring-1 hover:ring-white/60"
+                  isSel ? "ring-2 ring-cyan-400" : "hover:ring-1 hover:ring-white/60"
                 }`}
                 style={{
                   left: `${ov.x ?? 50}%`,
@@ -568,7 +708,6 @@ export function VideoPreview() {
                   opacity: animOpacity,
                   transform: `translate(-50%, -50%) scale(${animScale})`,
                 }}
-                title="Arrastra para mover el texto libremente"
               >
                 {ov.text}
               </div>
@@ -577,7 +716,7 @@ export function VideoPreview() {
         </div>
       </div>
 
-      {/* Barra de transporte */}
+      {/* Transporte */}
       <div className="h-11 border-t border-zinc-800/80 bg-[#0d0d11] px-4 flex items-center justify-between gap-3 shrink-0">
         <div className="font-mono text-xs tabular-nums flex items-center gap-1.5">
           <span className="text-cyan-400 font-semibold">{formatSMPTE(currentTime, fps)}</span>
@@ -592,14 +731,14 @@ export function VideoPreview() {
               setCurrentTime(0);
             }}
             className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition cursor-pointer"
-            title="Ir al inicio"
+            title="Inicio"
           >
             <RotateCcw className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={() => setCurrentTime(currentTime - 1)}
             className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition cursor-pointer"
-            title="-1 segundo"
+            title="-1s (Tecla J)"
           >
             <SkipBack className="w-3.5 h-3.5" />
           </button>
@@ -607,7 +746,7 @@ export function VideoPreview() {
             onClick={togglePlay}
             disabled={totalDuration <= 0}
             className="w-8 h-8 rounded-full bg-cyan-500 hover:bg-cyan-400 text-zinc-950 flex items-center justify-center transition cursor-pointer disabled:opacity-35 shadow-md"
-            title="Reproducir / Pausar (Espacio)"
+            title="Reproducir / Pausar (Espacio / K / L)"
           >
             {isPlaying ? (
               <Pause className="w-4 h-4 fill-current" />
@@ -618,7 +757,7 @@ export function VideoPreview() {
           <button
             onClick={() => setCurrentTime(currentTime + 1)}
             className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition cursor-pointer"
-            title="+1 segundo"
+            title="+1s"
           >
             <SkipForward className="w-3.5 h-3.5" />
           </button>
@@ -628,7 +767,6 @@ export function VideoPreview() {
           <button
             onClick={() => setMasterVolume(masterVolume > 0 ? 0 : 1)}
             className="text-zinc-400 hover:text-zinc-200 cursor-pointer"
-            title="Volumen maestro"
           >
             {masterVolume === 0 ? (
               <VolumeX className="w-3.5 h-3.5 text-rose-400" />

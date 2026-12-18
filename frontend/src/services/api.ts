@@ -131,26 +131,85 @@ export async function fetchDriveFiles(
   });
 }
 
-export async function uploadMediaToDrive(
+export function uploadMediaToDrive(
   settings: ConnectionSettings,
-  file: File
+  file: File,
+  onProgress?: (pct: number) => void
 ): Promise<{
   file: { id: string; name: string; size?: string };
   proxyJobId: string | null;
   proxyId?: string | null;
   hasProxy?: boolean;
 }> {
-  const form = new FormData();
-  form.append("file", file);
-  return apiFetch(
+  if (!settings.apiUrl) {
+    return Promise.reject(new Error("Configura la URL de Modal primero."));
+  }
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${settings.apiUrl}/api/drive/upload`);
+    if (settings.appSecret) {
+      xhr.setRequestHeader("X-App-Secret", settings.appSecret);
+    }
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onProgress) {
+        onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          if (onProgress) onProgress(100);
+          resolve(JSON.parse(xhr.responseText));
+        } catch {
+          reject(new Error("Respuesta inválida al subir archivo."));
+        }
+      } else {
+        reject(new Error(`Error subiendo (${xhr.status})`));
+      }
+    };
+    xhr.onerror = () => reject(new Error("Error de red al subir a Google Drive."));
+    const form = new FormData();
+    form.append("file", file);
+    xhr.send(form);
+  });
+}
+
+export async function requestTranscription(
+  settings: ConnectionSettings,
+  params: {
+    sourceId: string;
+    sourceStart: number;
+    sourceEnd: number;
+    timelineOffset: number;
+    language?: string;
+  }
+): Promise<string> {
+  const res = await apiFetch<{ jobId: string }>(settings, "/api/transcribe", {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+  return res.jobId;
+}
+
+export async function requestSilenceAnalysis(
+  settings: ConnectionSettings,
+  params: {
+    sourceId: string;
+    sourceStart: number;
+    sourceEnd: number;
+    noiseDb?: number;
+    minSilenceDur?: number;
+  }
+): Promise<Array<{ start: number; end: number }>> {
+  const res = await apiFetch<{ segments: Array<{ start: number; end: number }> }>(
     settings,
-    "/api/drive/upload",
+    "/api/analyze/silences",
     {
       method: "POST",
-      body: form,
-    },
-    true
+      body: JSON.stringify(params),
+    }
   );
+  return res.segments || [];
 }
 
 export async function requestProxyGeneration(

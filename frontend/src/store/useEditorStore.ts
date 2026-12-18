@@ -14,6 +14,7 @@ import {
   TimelineProjectPayload,
   ToolMode,
   TrackControlState,
+  VideoOverlayClip,
 } from "../types/editor";
 import {
   buildProxyStreamUrl,
@@ -37,10 +38,11 @@ const CLIP_COLORS = [
   "from-fuchsia-600/85 to-purple-700/85 border-fuchsia-400/70",
 ];
 
-type TrackKey = "T1" | "I1" | "V1" | "A1" | "A2";
+type TrackKey = "T1" | "I1" | "V2" | "V1" | "A1" | "A2";
 
 interface HistorySnapshot {
   clips: TimelineClip[];
+  overlayVideos: VideoOverlayClip[];
   audioClips: AudioClip[];
   imageOverlays: ImageOverlay[];
   overlays: TextOverlay[];
@@ -54,20 +56,29 @@ export function getAudioClipDuration(clip: AudioClip): number {
   return Math.max(0.1, clip.sourceEnd - clip.sourceStart);
 }
 
+export function getVideoOverlayDuration(clip: VideoOverlayClip): number {
+  return Math.max(0.1, clip.sourceEnd - clip.sourceStart);
+}
+
 export function getTotalTimelineDuration(
   clips: TimelineClip[],
   audioClips: AudioClip[] = [],
   overlays: TextOverlay[] = [],
-  imageOverlays: ImageOverlay[] = []
+  imageOverlays: ImageOverlay[] = [],
+  overlayVideos: VideoOverlayClip[] = []
 ): number {
   const videoEnd = clips.reduce((sum, c) => sum + getClipDuration(c), 0);
+  const pipEnd = overlayVideos.reduce(
+    (max, v) => Math.max(max, v.timelineStart + getVideoOverlayDuration(v)),
+    0
+  );
   const audioEnd = audioClips.reduce(
     (max, a) => Math.max(max, a.timelineStart + getAudioClipDuration(a)),
     0
   );
   const overlayEnd = overlays.reduce((max, o) => Math.max(max, o.endTime), 0);
   const imageEnd = imageOverlays.reduce((max, i) => Math.max(max, i.endTime), 0);
-  return Math.max(videoEnd, audioEnd, overlayEnd, imageEnd);
+  return Math.max(videoEnd, pipEnd, audioEnd, overlayEnd, imageEnd);
 }
 
 export function getClipAtTimelineTime(
@@ -111,17 +122,20 @@ interface EditorState {
   fps: number;
   assets: MediaAsset[];
   clips: TimelineClip[];
+  overlayVideos: VideoOverlayClip[];
   audioClips: AudioClip[];
   imageOverlays: ImageOverlay[];
   overlays: TextOverlay[];
   markers: TimelineMarker[];
   tracks: Record<TrackKey, TrackControlState>;
   selectedClipId: string | null;
+  selectedVideoOverlayId: string | null;
   selectedAudioId: string | null;
   selectedImageId: string | null;
   selectedOverlayId: string | null;
   currentTime: number;
   isPlaying: boolean;
+  playbackSpeed: number; // 1 | 2 para atajos J/K/L
   zoom: number;
   snapEnabled: boolean;
   activeTool: ToolMode;
@@ -156,6 +170,7 @@ interface EditorState {
   toggleTrackControl: (track: TrackKey, field: keyof TrackControlState) => void;
   setCurrentTime: (t: number) => void;
   setIsPlaying: (playing: boolean) => void;
+  setPlaybackSpeed: (speed: number) => void;
   togglePlay: () => void;
   setConnection: (settings: ConnectionSettings) => void;
 
@@ -177,11 +192,13 @@ interface EditorState {
   updateAsset: (id: string, patch: Partial<MediaAsset>) => void;
 
   addClipFromAsset: (asset: MediaAsset, insertIndex?: number) => void;
+  addVideoOverlayFromAsset: (asset: MediaAsset, atTime?: number) => void;
   addAudioFromAsset: (asset: MediaAsset, track?: AudioTrackId, atTime?: number) => void;
   addImageOverlayFromAsset: (asset: MediaAsset, atTime?: number) => void;
   addFreezeFrame: (dataUrl: string, label?: string) => void;
 
   selectClip: (id: string | null) => void;
+  selectVideoOverlay: (id: string | null) => void;
   selectAudio: (id: string | null) => void;
   selectImage: (id: string | null) => void;
   selectOverlay: (id: string | null) => void;
@@ -189,10 +206,24 @@ interface EditorState {
   updateClip: (id: string, patch: Partial<TimelineClip>, recordHistory?: boolean) => void;
   applyFilterPreset: (clipId: string, preset: FilterPresetId) => void;
   extractAudioFromClip: (clipId: string) => void;
+  applySpeechSegmentsToClip: (
+    clipId: string,
+    segments: Array<{ start: number; end: number }>
+  ) => void;
+  addSubtitlesBatch: (
+    subtitles: Array<{ text: string; startTime: number; endTime: number }>
+  ) => void;
   reorderClip: (fromIndex: number, toIndex: number) => void;
   moveClip: (id: string, direction: -1 | 1) => void;
   duplicateClip: (id: string) => void;
   deleteClip: (id: string) => void;
+
+  updateVideoOverlay: (
+    id: string,
+    patch: Partial<VideoOverlayClip>,
+    recordHistory?: boolean
+  ) => void;
+  deleteVideoOverlay: (id: string) => void;
 
   updateAudioClip: (id: string, patch: Partial<AudioClip>, recordHistory?: boolean) => void;
   duplicateAudioClip: (id: string) => void;
@@ -213,12 +244,17 @@ interface EditorState {
 
   undo: () => void;
   redo: () => void;
-  exportProjectPayload: () => TimelineProjectPayload;
+  exportProjectPayload: (opts?: {
+    exportFormat?: "mp4" | "mp3";
+    exportQuality?: "720p" | "1080p";
+    fps?: number;
+  }) => TimelineProjectPayload;
 }
 
 function pushHistory(state: EditorState): Pick<EditorState, "past" | "future"> {
   const snap: HistorySnapshot = {
     clips: structuredClone(state.clips),
+    overlayVideos: structuredClone(state.overlayVideos),
     audioClips: structuredClone(state.audioClips),
     imageOverlays: structuredClone(state.imageOverlays),
     overlays: structuredClone(state.overlays),
@@ -235,6 +271,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   fps: 30,
   assets: [],
   clips: [],
+  overlayVideos: [],
   audioClips: [],
   imageOverlays: [],
   overlays: [],
@@ -242,16 +279,19 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   tracks: {
     T1: { muted: false, hidden: false, locked: false },
     I1: { muted: false, hidden: false, locked: false },
+    V2: { muted: false, hidden: false, locked: false },
     V1: { muted: false, hidden: false, locked: false },
     A1: { muted: false, hidden: false, locked: false },
     A2: { muted: false, hidden: false, locked: false },
   },
   selectedClipId: null,
+  selectedVideoOverlayId: null,
   selectedAudioId: null,
   selectedImageId: null,
   selectedOverlayId: null,
   currentTime: 0,
   isPlaying: false,
+  playbackSpeed: 1,
   zoom: 42,
   snapEnabled: true,
   activeTool: "select",
@@ -344,22 +384,36 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           if (!url) return null;
           return {
             ...c,
+            zoomEnd: c.zoomEnd ?? c.scale ?? 1,
+            voiceEnhance: Boolean(c.voiceEnhance),
             previewUrl: url,
             thumbnailUrl: thumbById.get(c.sourceId) || c.thumbnailUrl,
           };
         })
         .filter((c): c is TimelineClip => c !== null);
 
+      const restoredOverlayVideos = (snapshot.overlayVideos || [])
+        .map((v): VideoOverlayClip | null => {
+          const url = liveUrlById.get(v.sourceId) || (v.origin === "drive" ? v.previewUrl : "");
+          if (!url) return null;
+          return {
+            ...v,
+            previewUrl: url,
+            thumbnailUrl: thumbById.get(v.sourceId) || v.thumbnailUrl,
+          };
+        })
+        .filter((v): v is VideoOverlayClip => v !== null);
+
       const restoredAudio = (snapshot.audioClips || [])
-        .map((a) => {
+        .map((a): AudioClip | null => {
           const url = liveUrlById.get(a.sourceId) || (a.origin === "drive" ? a.previewUrl : "");
           if (!url) return null;
-          return { ...a, previewUrl: url };
+          return { ...a, voiceEnhance: Boolean(a.voiceEnhance), previewUrl: url };
         })
         .filter((a): a is AudioClip => a !== null);
 
       const restoredImages = (snapshot.imageOverlays || [])
-        .map((img) => {
+        .map((img): ImageOverlay | null => {
           const url =
             liveUrlById.get(img.sourceId) ||
             (img.previewUrl.startsWith("data:") ? img.previewUrl : "");
@@ -375,11 +429,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         currentTime: snapshot.currentTime || 0,
         assets: restoredAssets,
         clips: restoredClips,
+        overlayVideos: restoredOverlayVideos,
         audioClips: restoredAudio,
         imageOverlays: restoredImages,
         overlays: snapshot.overlays || [],
         markers: snapshot.markers || [],
-        tracks: snapshot.tracks || get().tracks,
+        tracks: { ...get().tracks, ...(snapshot.tracks || {}) },
         hydrated: true,
         saveStatus: "saved",
         lastSavedAt: snapshot.updatedAt || Date.now(),
@@ -396,7 +451,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     try {
       const updatedAt = Date.now();
       await saveWorkspaceSnapshot({
-        version: 3,
+        version: 4,
         updatedAt,
         projectName: s.projectName,
         aspectRatio: s.aspectRatio,
@@ -404,6 +459,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         currentTime: s.currentTime,
         assets: s.assets,
         clips: s.clips,
+        overlayVideos: s.overlayVideos,
         audioClips: s.audioClips,
         imageOverlays: s.imageOverlays,
         overlays: s.overlays,
@@ -422,11 +478,13 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       projectName: "Nuevo Proyecto",
       aspectRatio: "16:9",
       clips: [],
+      overlayVideos: [],
       audioClips: [],
       imageOverlays: [],
       overlays: [],
       markers: [],
       selectedClipId: null,
+      selectedVideoOverlayId: null,
       selectedAudioId: null,
       selectedImageId: null,
       selectedOverlayId: null,
@@ -462,6 +520,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           c.sourceId === localId
             ? { ...c, sourceId: driveId, origin: "drive" }
             : c
+        ),
+        overlayVideos: state.overlayVideos.map((v) =>
+          v.sourceId === localId
+            ? { ...v, sourceId: driveId, origin: "drive" }
+            : v
         ),
         audioClips: state.audioClips.map((a) =>
           a.sourceId === localId
@@ -503,6 +566,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           sourceEnd: c.sourceEnd ?? asset?.duration ?? 10,
           volume: c.volume ?? 1,
           muted: Boolean(c.muted),
+          voiceEnhance: Boolean(c.voiceEnhance),
           speed: c.speed ?? 1,
           reverse: Boolean(c.reverse),
           cropTop: c.cropTop ?? 0,
@@ -511,6 +575,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           cropRight: c.cropRight ?? 0,
           fitMode: c.fitMode ?? "contain",
           scale: c.scale ?? 1,
+          zoomEnd: c.zoomEnd ?? c.scale ?? 1,
           posX: c.posX ?? 0,
           posY: c.posY ?? 0,
           rotation: c.rotation ?? 0,
@@ -532,6 +597,33 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         };
       });
 
+      const restoredOverlayVideos: VideoOverlayClip[] = (
+        payload.overlayVideos || []
+      ).map((v) => {
+        const asset = assetById.get(v.sourceId);
+        return {
+          id: v.id || `pip_${crypto.randomUUID().slice(0, 8)}`,
+          sourceId: v.sourceId,
+          name: v.name || asset?.name || "B-Roll",
+          origin: asset?.origin ?? "drive",
+          previewUrl: asset?.previewUrl || "",
+          thumbnailUrl: asset?.thumbnailUrl,
+          sourceDuration: Math.max(v.sourceEnd || 10, asset?.duration || 10),
+          sourceStart: v.sourceStart ?? 0,
+          sourceEnd: v.sourceEnd ?? asset?.duration ?? 10,
+          timelineStart: v.timelineStart ?? 0,
+          x: v.x ?? 80,
+          y: v.y ?? 76,
+          scale: v.scale ?? 34,
+          opacity: v.opacity ?? 1,
+          volume: v.volume ?? 0.5,
+          muted: v.muted ?? true,
+          chromaKey: Boolean(v.chromaKey),
+          chromaColor: v.chromaColor ?? "#00ff00",
+          chromaSimilarity: v.chromaSimilarity ?? 0.25,
+        };
+      });
+
       const restoredAudio: AudioClip[] = (payload.audioClips || []).map((a) => {
         const asset = assetById.get(a.sourceId);
         return {
@@ -548,6 +640,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           timelineStart: a.timelineStart ?? 0,
           volume: a.volume ?? 0.85,
           muted: Boolean(a.muted),
+          voiceEnhance: Boolean(a.voiceEnhance),
           fadeIn: a.fadeIn ?? 0,
           fadeOut: a.fadeOut ?? 0,
         };
@@ -592,10 +685,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         aspectRatio: payload.aspectRatio || state.aspectRatio,
         fps: payload.fps || 30,
         clips: restoredClips,
+        overlayVideos: restoredOverlayVideos,
         audioClips: restoredAudio,
         imageOverlays: restoredImages,
         overlays: restoredOverlays,
         selectedClipId: restoredClips[0]?.id ?? null,
+        selectedVideoOverlayId: null,
         selectedAudioId: null,
         selectedImageId: null,
         selectedOverlayId: null,
@@ -616,19 +711,33 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     })),
 
   setCurrentTime: (t) => {
-    const { clips, audioClips, overlays, imageOverlays } = get();
-    const total = getTotalTimelineDuration(clips, audioClips, overlays, imageOverlays);
+    const { clips, audioClips, overlays, imageOverlays, overlayVideos } = get();
+    const total = getTotalTimelineDuration(
+      clips,
+      audioClips,
+      overlays,
+      imageOverlays,
+      overlayVideos
+    );
     set({ currentTime: Math.max(0, Math.min(Math.max(total, 0), t)) });
   },
   setIsPlaying: (isPlaying) => set({ isPlaying }),
+  setPlaybackSpeed: (playbackSpeed) => set({ playbackSpeed }),
   togglePlay: () => {
-    const { isPlaying, clips, audioClips, overlays, imageOverlays, currentTime } = get();
-    const total = getTotalTimelineDuration(clips, audioClips, overlays, imageOverlays);
+    const { isPlaying, clips, audioClips, overlays, imageOverlays, overlayVideos, currentTime } =
+      get();
+    const total = getTotalTimelineDuration(
+      clips,
+      audioClips,
+      overlays,
+      imageOverlays,
+      overlayVideos
+    );
     if (total <= 0) return;
     if (!isPlaying && currentTime >= total - 0.05) {
-      set({ currentTime: 0, isPlaying: true });
+      set({ currentTime: 0, isPlaying: true, playbackSpeed: 1 });
     } else {
-      set({ isPlaying: !isPlaying });
+      set({ isPlaying: !isPlaying, playbackSpeed: 1 });
     }
   },
   setConnection: (settings) => {
@@ -669,6 +778,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           timelineStart: Number(state.currentTime.toFixed(2)),
           volume: 0.85,
           muted: false,
+          voiceEnhance: false,
           fadeIn: 0,
           fadeOut: 0,
         };
@@ -677,6 +787,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           audioClips: [...state.audioClips, audioClip],
           selectedAudioId: audioClip.id,
           selectedClipId: null,
+          selectedVideoOverlayId: null,
           selectedImageId: null,
           selectedOverlayId: null,
         };
@@ -719,6 +830,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         sourceEnd: dur,
         volume: 1,
         muted: false,
+        voiceEnhance: false,
         speed: 1,
         reverse: false,
         cropTop: 0,
@@ -727,6 +839,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         cropRight: 0,
         fitMode: "contain",
         scale: 1,
+        zoomEnd: 1,
         posX: 0,
         posY: 0,
         rotation: 0,
@@ -756,6 +869,47 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         ...pushHistory(state),
         clips: nextClips,
         selectedClipId: clip.id,
+        selectedVideoOverlayId: null,
+        selectedAudioId: null,
+        selectedImageId: null,
+        selectedOverlayId: null,
+      };
+    }),
+
+  addVideoOverlayFromAsset: (asset, atTime) =>
+    set((state) => {
+      if (!asset.previewUrl || asset.kind !== "video") return state;
+      const dur = Math.max(0.5, asset.duration || 8);
+      const timelineStart =
+        typeof atTime === "number"
+          ? Math.max(0, Number(atTime.toFixed(2)))
+          : Number(state.currentTime.toFixed(2));
+      const pip: VideoOverlayClip = {
+        id: `pip_${crypto.randomUUID().slice(0, 8)}`,
+        sourceId: asset.id,
+        name: asset.name,
+        origin: asset.origin,
+        previewUrl: asset.previewUrl,
+        thumbnailUrl: asset.thumbnailUrl,
+        sourceDuration: dur,
+        sourceStart: 0,
+        sourceEnd: dur,
+        timelineStart,
+        x: 80,
+        y: 76,
+        scale: 34,
+        opacity: 1,
+        volume: 0.6,
+        muted: true,
+        chromaKey: false,
+        chromaColor: "#00ff00",
+        chromaSimilarity: 0.25,
+      };
+      return {
+        ...pushHistory(state),
+        overlayVideos: [...state.overlayVideos, pip],
+        selectedVideoOverlayId: pip.id,
+        selectedClipId: null,
         selectedAudioId: null,
         selectedImageId: null,
         selectedOverlayId: null,
@@ -784,6 +938,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         timelineStart,
         volume: 0.85,
         muted: false,
+        voiceEnhance: false,
         fadeIn: 0,
         fadeOut: 0,
       };
@@ -792,6 +947,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         audioClips: [...state.audioClips, audioClip],
         selectedAudioId: audioClip.id,
         selectedClipId: null,
+        selectedVideoOverlayId: null,
         selectedImageId: null,
         selectedOverlayId: null,
       };
@@ -874,6 +1030,15 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   selectClip: (id) =>
     set({
       selectedClipId: id,
+      selectedVideoOverlayId: null,
+      selectedAudioId: null,
+      selectedImageId: null,
+      selectedOverlayId: null,
+    }),
+  selectVideoOverlay: (id) =>
+    set({
+      selectedVideoOverlayId: id,
+      selectedClipId: null,
       selectedAudioId: null,
       selectedImageId: null,
       selectedOverlayId: null,
@@ -882,6 +1047,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set({
       selectedAudioId: id,
       selectedClipId: null,
+      selectedVideoOverlayId: null,
       selectedImageId: null,
       selectedOverlayId: null,
     }),
@@ -889,6 +1055,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set({
       selectedImageId: id,
       selectedClipId: null,
+      selectedVideoOverlayId: null,
       selectedAudioId: null,
       selectedOverlayId: null,
     }),
@@ -896,6 +1063,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set({
       selectedOverlayId: id,
       selectedClipId: null,
+      selectedVideoOverlayId: null,
       selectedAudioId: null,
       selectedImageId: null,
     }),
@@ -976,6 +1144,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         timelineStart: Number(clipTimelineStart.toFixed(3)),
         volume: targetClip.volume,
         muted: false,
+        voiceEnhance: targetClip.voiceEnhance,
         fadeIn: 0,
         fadeOut: 0,
         extractedFromVideo: true,
@@ -987,10 +1156,80 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         audioClips: [...state.audioClips, extracted],
         selectedAudioId: extracted.id,
         selectedClipId: null,
+        selectedVideoOverlayId: null,
         selectedImageId: null,
         selectedOverlayId: null,
       };
     }),
+
+  applySpeechSegmentsToClip: (clipId, segments) =>
+    set((state) => {
+      if (!segments.length) return state;
+      const idx = state.clips.findIndex((c) => c.id === clipId);
+      if (idx < 0) return state;
+      const base = state.clips[idx];
+      const replacement: TimelineClip[] = segments.map((seg, i) => ({
+        ...base,
+        id: i === 0 ? base.id : `clip_${crypto.randomUUID().slice(0, 8)}`,
+        sourceStart: Math.max(0, seg.start),
+        sourceEnd: Math.min(base.sourceDuration, seg.end),
+      }));
+      const nextClips = [...state.clips];
+      nextClips.splice(idx, 1, ...replacement);
+      return {
+        ...pushHistory(state),
+        clips: nextClips,
+        selectedClipId: replacement[0].id,
+      };
+    }),
+
+  addSubtitlesBatch: (subtitles) =>
+    set((state) => {
+      if (!subtitles.length) return state;
+      const created: TextOverlay[] = subtitles.map((sub) => ({
+        id: `txt_${crypto.randomUUID().slice(0, 8)}`,
+        text: sub.text,
+        startTime: Number(Math.max(0, sub.startTime).toFixed(2)),
+        endTime: Number(Math.max(sub.startTime + 0.35, sub.endTime).toFixed(2)),
+        fontSize: 48,
+        fontFamily: "sans",
+        color: "#FDE047",
+        bgOpacity: 0.72,
+        x: 50,
+        y: 84,
+        position: "bottom",
+        animation: "pop",
+      }));
+      return {
+        ...pushHistory(state),
+        overlays: [...state.overlays, ...created],
+        selectedOverlayId: created[0].id,
+      };
+    }),
+
+  updateVideoOverlay: (id, patch, recordHistory = false) =>
+    set((state) => ({
+      ...(recordHistory ? pushHistory(state) : {}),
+      overlayVideos: state.overlayVideos.map((v) => {
+        if (v.id !== id) return v;
+        const next = { ...v, ...patch };
+        next.timelineStart = Math.max(0, Number(next.timelineStart.toFixed(3)));
+        next.sourceStart = Math.max(0, Math.min(next.sourceDuration - 0.1, next.sourceStart));
+        next.sourceEnd = Math.max(
+          next.sourceStart + 0.1,
+          Math.min(next.sourceDuration, next.sourceEnd)
+        );
+        return next;
+      }),
+    })),
+
+  deleteVideoOverlay: (id) =>
+    set((state) => ({
+      ...pushHistory(state),
+      overlayVideos: state.overlayVideos.filter((v) => v.id !== id),
+      selectedVideoOverlayId:
+        state.selectedVideoOverlayId === id ? null : state.selectedVideoOverlayId,
+    })),
 
   reorderClip: (fromIndex, toIndex) =>
     set((state) => {
@@ -1282,12 +1521,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       const previous = state.past[state.past.length - 1];
       const currentSnap: HistorySnapshot = {
         clips: structuredClone(state.clips),
+        overlayVideos: structuredClone(state.overlayVideos),
         audioClips: structuredClone(state.audioClips),
         imageOverlays: structuredClone(state.imageOverlays),
         overlays: structuredClone(state.overlays),
       };
       return {
         clips: previous.clips,
+        overlayVideos: previous.overlayVideos,
         audioClips: previous.audioClips,
         imageOverlays: previous.imageOverlays,
         overlays: previous.overlays,
@@ -1302,12 +1543,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       const next = state.future[0];
       const currentSnap: HistorySnapshot = {
         clips: structuredClone(state.clips),
+        overlayVideos: structuredClone(state.overlayVideos),
         audioClips: structuredClone(state.audioClips),
         imageOverlays: structuredClone(state.imageOverlays),
         overlays: structuredClone(state.overlays),
       };
       return {
         clips: next.clips,
+        overlayVideos: next.overlayVideos,
         audioClips: next.audioClips,
         imageOverlays: next.imageOverlays,
         overlays: next.overlays,
@@ -1316,27 +1559,25 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       };
     }),
 
-  exportProjectPayload: () => {
+  exportProjectPayload: (opts) => {
     const {
       projectName,
       aspectRatio,
       fps,
       clips,
+      overlayVideos,
       audioClips,
       imageOverlays,
       overlays,
       tracks,
     } = get();
-    const posToY: Record<TextOverlay["position"], string> = {
-      top: "h*0.12",
-      center: "(h-text_h)/2",
-      bottom: "h*0.82",
-    };
     return {
-      version: 3,
+      version: 4,
       projectName,
       aspectRatio,
-      fps,
+      fps: opts?.fps ?? fps,
+      exportFormat: opts?.exportFormat ?? "mp4",
+      exportQuality: opts?.exportQuality ?? "1080p",
       clips: clips.map((c) => ({
         id: c.id,
         sourceId: c.sourceId,
@@ -1345,6 +1586,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         sourceEnd: Number(c.sourceEnd.toFixed(3)),
         volume: Number(c.volume.toFixed(2)),
         muted: c.muted || tracks.V1.muted,
+        voiceEnhance: Boolean(c.voiceEnhance),
         speed: Number(c.speed.toFixed(2)),
         reverse: c.reverse,
         cropTop: c.cropTop,
@@ -1353,6 +1595,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         cropRight: c.cropRight,
         fitMode: c.fitMode,
         scale: Number(c.scale.toFixed(2)),
+        zoomEnd: Number((c.zoomEnd ?? c.scale).toFixed(2)),
         posX: Number(c.posX.toFixed(1)),
         posY: Number(c.posY.toFixed(1)),
         rotation: c.rotation,
@@ -1370,6 +1613,25 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         transitionOut: c.transitionOut,
         transitionDuration: c.transitionDuration,
       })),
+      overlayVideos: tracks.V2.hidden
+        ? []
+        : overlayVideos.map((v) => ({
+            id: v.id,
+            sourceId: v.sourceId,
+            name: v.name,
+            timelineStart: Number(v.timelineStart.toFixed(3)),
+            sourceStart: Number(v.sourceStart.toFixed(3)),
+            sourceEnd: Number(v.sourceEnd.toFixed(3)),
+            x: v.x,
+            y: v.y,
+            scale: v.scale,
+            opacity: v.opacity,
+            volume: Number(v.volume.toFixed(2)),
+            muted: v.muted || tracks.V2.muted,
+            chromaKey: Boolean(v.chromaKey),
+            chromaColor: v.chromaColor,
+            chromaSimilarity: v.chromaSimilarity,
+          })),
       audioClips: audioClips.map((a) => ({
         id: a.id,
         track: a.track,
@@ -1380,6 +1642,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         sourceEnd: Number(a.sourceEnd.toFixed(3)),
         volume: Number(a.volume.toFixed(2)),
         muted: a.muted || tracks[a.track].muted,
+        voiceEnhance: Boolean(a.voiceEnhance),
         fadeIn: Number(a.fadeIn.toFixed(2)),
         fadeOut: Number(a.fadeOut.toFixed(2)),
       })),
