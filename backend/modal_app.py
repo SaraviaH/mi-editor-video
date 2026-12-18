@@ -346,14 +346,13 @@ def detect_silences_task(
 )
 @modal.asgi_app()
 def web_api():
-    from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+    from fastapi import Body, Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import StreamingResponse
-    from pydantic import BaseModel
 
     from drive_client import DriveClient
 
-    api = FastAPI(title="Mi Editor de Video API", version="3.0.0")
+    api = FastAPI(title="Mi Editor de Video API", version="3.0.1")
     api.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -373,36 +372,9 @@ def web_api():
         if provided != expected:
             raise HTTPException(status_code=401, detail="Clave de acceso inválida (APP_SECRET).")
 
-    class ProxyRequest(BaseModel):
-        sourceId: str
-        sourceName: str
-
-    class ProjectSaveRequest(BaseModel):
-        name: str
-        timeline: dict[str, Any]
-
-    class TranscribeRequest(BaseModel):
-        sourceId: str
-        sourceStart: float = 0.0
-        sourceEnd: float
-        timelineOffset: float = 0.0
-        language: str = "es"
-
-    class SilenceRequest(BaseModel):
-        sourceId: str
-        sourceStart: float = 0.0
-        sourceEnd: float
-        noiseDb: float = -32.0
-        minSilenceDur: float = 0.45
-
-    class TTSRequest(BaseModel):
-        text: str
-        voice: str = "es-MX-DaliaNeural"
-        rate: str = "+0%"
-
     @api.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"ok": True, "service": APP_NAME, "version": "3.0.0"}
+        return {"ok": True, "service": APP_NAME, "version": "3.0.1"}
 
     @api.get("/api/drive/files", dependencies=[Depends(verify_secret)])
     def list_drive_files() -> dict[str, Any]:
@@ -456,14 +428,21 @@ def web_api():
         return {"file": uploaded, "proxyJobId": job_id, "proxyId": None, "hasProxy": False}
 
     @api.post("/api/proxy", dependencies=[Depends(verify_secret)])
-    def start_proxy(req: ProxyRequest) -> dict[str, Any]:
+    def start_proxy(req: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        source_id = str(req.get("sourceId") or "").strip()
+        source_name = str(req.get("sourceName") or "video.mp4").strip()
+        if not source_id:
+            raise HTTPException(status_code=400, detail="Falta sourceId.")
         job_id = f"proxy_{uuid.uuid4().hex[:10]}"
         _update_job(job_id, id=job_id, type="proxy", status="queued", progress=0, message="En cola...")
-        generate_proxy_task.spawn(job_id, req.sourceId, req.sourceName)
+        generate_proxy_task.spawn(job_id, source_id, source_name)
         return {"jobId": job_id}
 
     @api.post("/api/transcribe", dependencies=[Depends(verify_secret)])
-    def start_transcribe(req: TranscribeRequest) -> dict[str, Any]:
+    def start_transcribe(req: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        source_id = str(req.get("sourceId") or "").strip()
+        if not source_id:
+            raise HTTPException(status_code=400, detail="Falta sourceId.")
         job_id = f"sub_{uuid.uuid4().hex[:10]}"
         _update_job(
             job_id,
@@ -475,30 +454,35 @@ def web_api():
         )
         transcribe_clip_task.spawn(
             job_id,
-            req.sourceId,
-            req.sourceStart,
-            req.sourceEnd,
-            req.timelineOffset,
-            req.language,
+            source_id,
+            float(req.get("sourceStart", 0.0)),
+            float(req.get("sourceEnd", 10.0)),
+            float(req.get("timelineOffset", 0.0)),
+            str(req.get("language", "es")),
         )
         return {"jobId": job_id}
 
     @api.post("/api/analyze/silences", dependencies=[Depends(verify_secret)])
-    def analyze_silences(req: SilenceRequest) -> dict[str, Any]:
+    def analyze_silences(req: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        source_id = str(req.get("sourceId") or "").strip()
+        if not source_id:
+            raise HTTPException(status_code=400, detail="Falta sourceId.")
         segments = detect_silences_task.remote(
-            req.sourceId,
-            req.sourceStart,
-            req.sourceEnd,
-            req.noiseDb,
-            req.minSilenceDur,
+            source_id,
+            float(req.get("sourceStart", 0.0)),
+            float(req.get("sourceEnd", 10.0)),
+            float(req.get("noiseDb", -32.0)),
+            float(req.get("minSilenceDur", 0.45)),
         )
         return {"segments": segments}
 
     @api.post("/api/tts", dependencies=[Depends(verify_secret)])
-    async def generate_tts_voiceover(req: TTSRequest) -> dict[str, Any]:
+    async def generate_tts_voiceover(req: dict[str, Any] = Body(...)) -> dict[str, Any]:
         import edge_tts
 
-        clean_text = req.text.strip()
+        clean_text = str(req.get("text") or "").strip()
+        voice = str(req.get("voice") or "es-MX-DaliaNeural").strip()
+        rate = str(req.get("rate") or "+0%").strip()
         if not clean_text:
             raise HTTPException(status_code=400, detail="Escribe el texto para narrar.")
         if len(clean_text) > 3000:
@@ -507,12 +491,12 @@ def web_api():
         drive = DriveClient()
         folders = drive.ensure_workspace()
         ts = time.strftime("%H%M%S")
-        short_voice = req.voice.split("-")[-1].replace("Neural", "")
+        short_voice = voice.split("-")[-1].replace("Neural", "")
         filename = f"VozIA_{short_voice}_{ts}.mp3"
 
         with tempfile.TemporaryDirectory() as tmp:
             out_mp3 = os.path.join(tmp, filename)
-            comm = edge_tts.Communicate(clean_text, voice=req.voice, rate=req.rate)
+            comm = edge_tts.Communicate(clean_text, voice=voice, rate=rate)
             await comm.save(out_mp3)
 
             file_size = os.path.getsize(out_mp3)
@@ -621,13 +605,15 @@ def web_api():
         return {"timeline": drive.load_project(file_id)}
 
     @api.post("/api/projects", dependencies=[Depends(verify_secret)])
-    def save_project(req: ProjectSaveRequest) -> dict[str, Any]:
+    def save_project(req: dict[str, Any] = Body(...)) -> dict[str, Any]:
         drive = DriveClient()
-        saved = drive.save_project(req.name, req.timeline)
+        name = str(req.get("name") or "Mi Proyecto").strip()
+        timeline = req.get("timeline") or {}
+        saved = drive.save_project(name, timeline)
         return {"saved": saved}
 
     @api.post("/api/render", dependencies=[Depends(verify_secret)])
-    def start_render(timeline: dict[str, Any]) -> dict[str, Any]:
+    def start_render(timeline: dict[str, Any] = Body(...)) -> dict[str, Any]:
         export_format = str(timeline.get("exportFormat", "mp4")).lower()
         if export_format != "mp3" and not timeline.get("clips"):
             raise HTTPException(status_code=400, detail="Agrega al menos un clip de video al timeline.")
