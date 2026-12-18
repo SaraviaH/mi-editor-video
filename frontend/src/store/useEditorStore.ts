@@ -7,6 +7,7 @@ import {
   FilterPresetId,
   ImageOverlay,
   MediaAsset,
+  SidebarTab,
   TextOverlay,
   TimelineClip,
   TimelineMarker,
@@ -115,6 +116,9 @@ interface EditorState {
   activeTool: ToolMode;
   showSafeArea: boolean;
   masterVolume: number;
+  activeSidebarTab: SidebarTab;
+  leftPanelOpen: boolean;
+  rightPanelOpen: boolean;
   connection: ConnectionSettings;
   past: HistorySnapshot[];
   future: HistorySnapshot[];
@@ -126,6 +130,9 @@ interface EditorState {
   setActiveTool: (tool: ToolMode) => void;
   setShowSafeArea: (show: boolean) => void;
   setMasterVolume: (vol: number) => void;
+  setActiveSidebarTab: (tab: SidebarTab) => void;
+  toggleLeftPanel: () => void;
+  toggleRightPanel: () => void;
   toggleTrackControl: (track: TrackKey, field: keyof TrackControlState) => void;
   setCurrentTime: (t: number) => void;
   setIsPlaying: (playing: boolean) => void;
@@ -163,9 +170,10 @@ interface EditorState {
 
   splitAtTime: (time?: number) => void;
 
-  addTextOverlay: (atTime?: number, presetText?: string) => void;
+  addTextOverlay: (atTime?: number, preset?: Partial<TextOverlay>) => void;
   updateOverlay: (id: string, patch: Partial<TextOverlay>, recordHistory?: boolean) => void;
   deleteOverlay: (id: string) => void;
+  importProjectMetadata: (payload: Partial<TimelineProjectPayload>) => void;
 
   addMarker: (time?: number, label?: string) => void;
   removeMarker: (id: string) => void;
@@ -216,6 +224,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   activeTool: "select",
   showSafeArea: false,
   masterVolume: 1,
+  activeSidebarTab: "media",
+  leftPanelOpen: true,
+  rightPanelOpen: true,
   connection: loadConnectionSettings(),
   past: [],
   future: [],
@@ -228,6 +239,16 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   setShowSafeArea: (showSafeArea) => set({ showSafeArea }),
   setMasterVolume: (masterVolume) =>
     set({ masterVolume: Math.max(0, Math.min(1, masterVolume)) }),
+
+  setActiveSidebarTab: (tab) =>
+    set((state) => ({
+      activeSidebarTab: tab,
+      leftPanelOpen:
+        state.activeSidebarTab === tab ? !state.leftPanelOpen : true,
+    })),
+
+  toggleLeftPanel: () => set((state) => ({ leftPanelOpen: !state.leftPanelOpen })),
+  toggleRightPanel: () => set((state) => ({ rightPanelOpen: !state.rightPanelOpen })),
 
   toggleTrackControl: (track, field) =>
     set((state) => ({
@@ -791,7 +812,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       return state;
     }),
 
-  addTextOverlay: (atTime, presetText = "Tu título aquí") =>
+  addTextOverlay: (atTime, preset) =>
     set((state) => {
       const total = Math.max(
         5,
@@ -806,17 +827,21 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         Math.max(0, typeof atTime === "number" ? atTime : state.currentTime).toFixed(2)
       );
       const end = Number(Math.max(start + 0.8, Math.min(total + 3, start + 3)).toFixed(2));
+      const pos = preset?.position ?? "bottom";
+      const defaultY = pos === "top" ? 14 : pos === "center" ? 50 : 84;
       const overlay: TextOverlay = {
         id: `txt_${crypto.randomUUID().slice(0, 8)}`,
-        text: presetText,
+        text: preset?.text ?? "Tu título aquí",
         startTime: start,
         endTime: end,
-        fontSize: 54,
-        fontFamily: "sans",
-        color: "#FFFFFF",
-        bgOpacity: 0.55,
-        position: "bottom",
-        animation: "fade",
+        fontSize: preset?.fontSize ?? 54,
+        fontFamily: preset?.fontFamily ?? "sans",
+        color: preset?.color ?? "#FFFFFF",
+        bgOpacity: preset?.bgOpacity ?? 0.55,
+        x: preset?.x ?? 50,
+        y: preset?.y ?? defaultY,
+        position: pos,
+        animation: preset?.animation ?? "fade",
       };
       return {
         ...pushHistory(state),
@@ -834,6 +859,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       overlays: state.overlays.map((o) => {
         if (o.id !== id) return o;
         const next = { ...o, ...patch };
+        if (patch.position && patch.y === undefined) {
+          next.y = patch.position === "top" ? 14 : patch.position === "center" ? 50 : 84;
+        }
+        next.x = Math.max(5, Math.min(95, Number((next.x ?? 50).toFixed(1))));
+        next.y = Math.max(5, Math.min(95, Number((next.y ?? 84).toFixed(1))));
         next.startTime = Math.max(0, Number(next.startTime.toFixed(3)));
         next.endTime = Math.max(next.startTime + 0.2, Number(next.endTime.toFixed(3)));
         return next;
@@ -845,6 +875,29 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       ...pushHistory(state),
       overlays: state.overlays.filter((o) => o.id !== id),
       selectedOverlayId: state.selectedOverlayId === id ? null : state.selectedOverlayId,
+    })),
+
+  importProjectMetadata: (payload) =>
+    set((state) => ({
+      ...pushHistory(state),
+      projectName: payload.projectName || state.projectName,
+      aspectRatio: payload.aspectRatio || state.aspectRatio,
+      overlays: Array.isArray(payload.overlays)
+        ? payload.overlays.map((o) => ({
+            id: o.id || `txt_${crypto.randomUUID().slice(0, 8)}`,
+            text: o.text || "Texto",
+            startTime: o.startTime ?? 0,
+            endTime: o.endTime ?? 3,
+            fontSize: o.fontSize ?? 54,
+            fontFamily: o.fontFamily ?? "sans",
+            color: o.color ?? "#FFFFFF",
+            bgOpacity: o.bgOpacity ?? 0.55,
+            x: 50,
+            y: 84,
+            position: "bottom",
+            animation: "fade",
+          }))
+        : state.overlays,
     })),
 
   addMarker: (atTime, label) =>
@@ -995,8 +1048,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
             fontFamily: o.fontFamily,
             color: o.color,
             bgOpacity: o.bgOpacity,
-            xExpr: "(w-text_w)/2",
-            yExpr: posToY[o.position],
+            xExpr: `(w-text_w)*${((o.x ?? 50) / 100).toFixed(3)}`,
+            yExpr: `(h-text_h)*${((o.y ?? 84) / 100).toFixed(3)}`,
           })),
     };
   },

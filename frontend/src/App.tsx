@@ -1,23 +1,32 @@
 import { useEffect, useState } from "react";
 import { UploadCloud } from "lucide-react";
 import { Header } from "./components/Header";
-import { MediaBin } from "./components/MediaBin";
+import { LeftRail } from "./components/LeftRail";
+import { LeftPanel } from "./components/LeftPanel";
 import { VideoPreview } from "./components/VideoPreview";
 import { Inspector } from "./components/Inspector";
 import { Timeline } from "./components/Timeline";
 import { SettingsModal } from "./components/SettingsModal";
 import { RenderModal } from "./components/RenderModal";
+import { CommandPalette } from "./components/CommandPalette";
 import { useEditorStore } from "./store/useEditorStore";
 import { createLocalAssetFromFile, detectMediaKind } from "./utils/media";
 
 export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [renderOpen, setRenderOpen] = useState(false);
+  const [commandsOpen, setCommandsOpen] = useState(false);
   const [globalDragging, setGlobalDragging] = useState(false);
 
-  // Atajos de teclado Pro (Espacio, V, C, S, M, Supr, Ctrl+Z/Y)
+  // Atajos de teclado Pro (Espacio, V, C, S, M, Supr, Ctrl+K, Ctrl+Z/Y)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandsOpen((open) => !open);
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -72,7 +81,7 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Drag & Drop global para soltar videos, audios e imágenes directo al editor
+  // Drag & Drop global
   useEffect(() => {
     let dragCounter = 0;
 
@@ -131,10 +140,12 @@ export default function App() {
       <Header
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenRender={() => setRenderOpen(true)}
+        onOpenCommands={() => setCommandsOpen(true)}
       />
 
       <main className="flex-1 flex min-h-0 overflow-hidden">
-        <MediaBin onOpenSettings={() => setSettingsOpen(true)} />
+        <LeftRail />
+        <LeftPanel onOpenSettings={() => setSettingsOpen(true)} />
         <VideoPreview />
         <Inspector />
       </main>
@@ -155,6 +166,13 @@ export default function App() {
         </div>
       )}
 
+      {commandsOpen && (
+        <CommandPalette
+          onClose={() => setCommandsOpen(false)}
+          onOpenRender={() => setRenderOpen(true)}
+          onOpenSettings={() => setSettingsOpen(true)}
+        />
+      )}
       {settingsOpen && <SettingsModal onClose={() => setSettingsOpen(false)} />}
       {renderOpen && (
         <RenderModal

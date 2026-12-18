@@ -3,6 +3,7 @@ export type MediaKind = "video" | "audio" | "image";
 export type AudioTrackId = "A1" | "A2";
 export type ToolMode = "select" | "razor";
 export type FitMode = "contain" | "cover";
+export type SidebarTab = "media" | "text" | "filters" | "transitions" | "layers";
 export type TransitionType =
   | "none"
   | "fade"
@@ -122,6 +123,8 @@ export interface TextOverlay {
   fontFamily: "sans" | "serif" | "mono";
   color: string;
   bgOpacity: number; // 0 .. 1
+  x: number; // 0 .. 100 (%)
+  y: number; // 0 .. 100 (%)
   position: "top" | "center" | "bottom";
   animation: "none" | "fade" | "pop";
 }

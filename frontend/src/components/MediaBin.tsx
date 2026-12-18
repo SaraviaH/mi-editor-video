@@ -8,6 +8,7 @@ import {
   Image as ImageIcon,
   Loader2,
   Music,
+  PanelLeftClose,
   Plus,
   RefreshCw,
   Upload,
@@ -37,7 +38,13 @@ function formatDuration(sec?: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
-export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
+export function MediaBin({
+  onOpenSettings,
+  onCollapse,
+}: {
+  onOpenSettings: () => void;
+  onCollapse?: () => void;
+}) {
   const {
     assets,
     connection,
@@ -208,23 +215,34 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
       }}
       onDragLeave={() => setDragOverBin(false)}
       onDrop={handleDropFiles}
-      className={`w-76 border-r border-zinc-800/90 bg-[#0c0c0f] flex flex-col shrink-0 min-h-0 transition ${
+      className={`w-72 border-r border-zinc-800/90 bg-[#0c0c0f] flex flex-col shrink-0 min-h-0 transition ${
         dragOverBin ? "ring-2 ring-inset ring-cyan-400 bg-cyan-950/20" : ""
       }`}
     >
       <div className="p-3 border-b border-zinc-800/80 space-y-2.5">
         <div className="flex items-center justify-between">
-          <h2 className="text-[11px] font-bold uppercase tracking-widest text-zinc-400">
-            Bandeja de Medios
+          <h2 className="text-[11px] font-bold uppercase tracking-widest text-zinc-300">
+            Medios
           </h2>
-          <button
-            onClick={handleSyncDrive}
-            disabled={loadingDrive}
-            className="inline-flex items-center gap-1 text-[11px] font-medium text-cyan-400 hover:text-cyan-300 cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3 h-3 ${loadingDrive ? "animate-spin" : ""}`} />
-            <span>Sync Drive</span>
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={handleSyncDrive}
+              disabled={loadingDrive}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-cyan-400 hover:text-cyan-300 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${loadingDrive ? "animate-spin" : ""}`} />
+              <span>Sync Drive</span>
+            </button>
+            {onCollapse && (
+              <button
+                onClick={onCollapse}
+                className="p-1 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 transition cursor-pointer"
+                title="Ocultar panel lateral"
+              >
+                <PanelLeftClose className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="grid grid-cols-2 gap-1.5">

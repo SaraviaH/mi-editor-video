@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
   Grid,
+  PanelRightClose,
+  PanelRightOpen,
   Pause,
   Play,
   RotateCcw,
@@ -40,19 +42,33 @@ export function VideoPreview() {
     isPlaying,
     showSafeArea,
     masterVolume,
+    rightPanelOpen,
+    selectedOverlayId,
+    selectedImageId,
     setCurrentTime,
     setIsPlaying,
     setShowSafeArea,
     setMasterVolume,
+    toggleRightPanel,
+    selectOverlay,
+    selectImage,
+    updateOverlay,
+    updateImageOverlay,
     addFreezeFrame,
     togglePlay,
   } = useEditorStore();
 
   const videoRef = useRef<HTMLVideoElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
   const audioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   const activeUrlRef = useRef<string>("");
   const lastFrameTsRef = useRef<number | null>(null);
+
   const [snapFeedback, setSnapFeedback] = useState<string | null>(null);
+  const [snapGuides, setSnapGuides] = useState<{ x: boolean; y: boolean }>({
+    x: false,
+    y: false,
+  });
 
   const totalDuration = useMemo(
     () => getTotalTimelineDuration(clips, audioClips, overlays, imageOverlays),
@@ -81,7 +97,7 @@ export function VideoPreview() {
     [overlays, currentTime, tracks.T1.hidden]
   );
 
-  // Sincronizar elemento <video> (Pista V1)
+  // Sincronizar <video>
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !activeHit) {
@@ -120,7 +136,7 @@ export function VideoPreview() {
     }
   }, [activeHit, isPlaying, tracks.V1.muted, masterVolume]);
 
-  // Sincronizar pistas independientes de audio (A1 y A2) con volumen y fades
+  // Sincronizar pistas de audio A1 / A2
   useEffect(() => {
     const map = audioElsRef.current;
     const validIds = new Set(audioClips.map((a) => a.id));
@@ -186,7 +202,7 @@ export function VideoPreview() {
     };
   }, []);
 
-  // Reloj maestro de reproducción
+  // Reloj maestro
   useEffect(() => {
     if (!isPlaying) {
       lastFrameTsRef.current = null;
@@ -218,6 +234,53 @@ export function VideoPreview() {
     return () => cancelAnimationFrame(rafId);
   }, [isPlaying]);
 
+  // Arrastre directo sobre el lienzo (estilo Figma con imán al centro 50%)
+  const startStageDrag = (
+    e: React.MouseEvent,
+    type: "text" | "image",
+    id: string,
+    initX: number,
+    initY: number
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (type === "text") selectOverlay(id);
+    else selectImage(id);
+
+    const stage = stageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
+
+    const onMove = (ev: MouseEvent) => {
+      const dxPct = ((ev.clientX - startClientX) / rect.width) * 100;
+      const dyPct = ((ev.clientY - startClientY) / rect.height) * 100;
+      let nx = Math.max(5, Math.min(95, initX + dxPct));
+      let ny = Math.max(5, Math.min(95, initY + dyPct));
+
+      const snapX = Math.abs(nx - 50) < 2.2;
+      const snapY = Math.abs(ny - 50) < 2.2;
+      if (snapX) nx = 50;
+      if (snapY) ny = 50;
+      setSnapGuides({ x: snapX, y: snapY });
+
+      if (type === "text") {
+        updateOverlay(id, { x: Number(nx.toFixed(1)), y: Number(ny.toFixed(1)) });
+      } else {
+        updateImageOverlay(id, { x: Number(nx.toFixed(1)), y: Number(ny.toFixed(1)) });
+      }
+    };
+
+    const onUp = () => {
+      setSnapGuides({ x: false, y: false });
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
   const captureCurrentFrameDataUrl = (): string | null => {
     const video = videoRef.current;
     if (!video || video.readyState < 2 || !video.videoWidth) return null;
@@ -237,7 +300,7 @@ export function VideoPreview() {
   const handleFreezeFrame = () => {
     const dataUrl = captureCurrentFrameDataUrl();
     if (!dataUrl) {
-      setSnapFeedback("Carga un video en el cabezal primero");
+      setSnapFeedback("Posiciona el cabezal sobre un video");
       setTimeout(() => setSnapFeedback(null), 2200);
       return;
     }
@@ -259,16 +322,10 @@ export function VideoPreview() {
 
   const frameClass =
     aspectRatio === "9:16"
-      ? "aspect-[9/16] h-full max-h-[360px]"
+      ? "aspect-[9/16] h-full max-h-[350px]"
       : aspectRatio === "1:1"
-        ? "aspect-square h-full max-h-[350px]"
+        ? "aspect-square h-full max-h-[340px]"
         : "aspect-video w-full max-w-[680px]";
-
-  const posClass: Record<"top" | "center" | "bottom", string> = {
-    top: "top-[10%]",
-    center: "top-1/2 -translate-y-1/2",
-    bottom: "bottom-[10%]",
-  };
 
   const fontClass: Record<"sans" | "serif" | "mono", string> = {
     sans: "font-sans",
@@ -276,7 +333,6 @@ export function VideoPreview() {
     mono: "font-mono",
   };
 
-  // Calcular estilos en vivo: Crop + Transform + Efectos + Transiciones
   let videoStyle: React.CSSProperties = {};
   if (activeHit) {
     const { clip, offsetInClip, clipDuration } = activeHit;
@@ -331,70 +387,83 @@ export function VideoPreview() {
   }
 
   return (
-    <section className="flex-1 flex flex-col bg-[#09090c] min-w-0 min-h-0">
-      {/* Barra superior del monitor */}
-      <div className="h-9 border-b border-zinc-800/80 px-3 flex items-center justify-between text-[11px] text-zinc-400 shrink-0 gap-2">
-        <div className="flex items-center gap-2">
-          <span className="font-semibold uppercase tracking-wider text-zinc-300">
-            Monitor
+    <section className="flex-1 flex flex-col bg-[#08080b] min-w-0 min-h-0">
+      {/* Barra superior del monitor con botones rectangulares icono + texto */}
+      <div className="h-10 border-b border-zinc-800/80 px-3 flex items-center justify-between text-[11px] shrink-0 gap-2 bg-[#0c0c10]">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="font-bold uppercase tracking-wider text-zinc-300">
+            Lienzo
           </span>
           <span className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 font-mono text-[10px] text-cyan-400">
             {aspectRatio} · {fps}fps
           </span>
           {snapFeedback && (
-            <span className="text-[10px] text-emerald-300 bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded">
+            <span className="text-[10px] text-emerald-300 bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded truncate">
               {snapFeedback}
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             onClick={handleFreezeFrame}
             disabled={!activeHit}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300 text-[11px] transition cursor-pointer disabled:opacity-35"
-            title="Congelar el cuadro actual e insertarlo en la pista I1"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-200 text-[11px] font-medium transition cursor-pointer disabled:opacity-35"
+            title="Congelar el cuadro actual en la pista I1"
           >
-            <Snowflake className="w-3 h-3 text-cyan-400" />
-            <span className="hidden lg:inline">Congelar</span>
+            <Snowflake className="w-3.5 h-3.5 text-cyan-400" />
+            <span>Congelar</span>
           </button>
 
           <button
             onClick={handleDownloadSnapshot}
             disabled={!activeHit}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300 text-[11px] transition cursor-pointer disabled:opacity-35"
-            title="Descargar cuadro actual como miniatura PNG"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-200 text-[11px] font-medium transition cursor-pointer disabled:opacity-35"
+            title="Guardar cuadro actual como imagen PNG"
           >
-            <Camera className="w-3 h-3 text-amber-400" />
-            <span className="hidden lg:inline">PNG</span>
+            <Camera className="w-3.5 h-3.5 text-amber-400" />
+            <span>Captura PNG</span>
           </button>
 
           <button
             onClick={() => setShowSafeArea(!showSafeArea)}
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] transition cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium transition cursor-pointer ${
               showSafeArea
                 ? "bg-cyan-500/15 border-cyan-500/40 text-cyan-300"
-                : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800"
             }`}
-            title="Mostrar guías de zona segura"
           >
-            <Grid className="w-3 h-3" />
+            <Grid className="w-3.5 h-3.5" />
             <span>Guías</span>
+          </button>
+
+          <button
+            onClick={toggleRightPanel}
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300 text-[11px] font-medium transition cursor-pointer"
+            title="Mostrar u ocultar Inspector derecho"
+          >
+            {rightPanelOpen ? (
+              <PanelRightClose className="w-3.5 h-3.5 text-zinc-400" />
+            ) : (
+              <PanelRightOpen className="w-3.5 h-3.5 text-cyan-400" />
+            )}
+            <span className="hidden xl:inline">Inspector</span>
           </button>
         </div>
       </div>
 
-      {/* Lienzo del visor */}
+      {/* Área del lienzo interactivo */}
       <div className="flex-1 w-full flex items-center justify-center p-3 min-h-0">
         <div
-          className={`relative bg-black rounded-lg overflow-hidden border border-zinc-800 shadow-[0_0_40px_rgba(0,0,0,0.85)] flex items-center justify-center ${frameClass}`}
+          ref={stageRef}
+          className={`relative bg-black rounded-lg overflow-hidden border border-zinc-800 shadow-[0_0_45px_rgba(0,0,0,0.85)] flex items-center justify-center select-none ${frameClass}`}
         >
           {activeHit && !tracks.V1.hidden ? (
             <video
               ref={videoRef}
               playsInline
               style={videoStyle}
-              className={`w-full h-full ${
+              className={`w-full h-full pointer-events-none ${
                 activeHit.clip.fitMode === "cover" ? "object-cover" : "object-contain"
               }`}
             />
@@ -409,7 +478,7 @@ export function VideoPreview() {
             </div>
           )}
 
-          {/* Viñeta cinematográfica */}
+          {/* Viñeta */}
           {activeHit?.clip.vignette && !tracks.V1.hidden && (
             <div
               className="absolute inset-0 pointer-events-none z-10"
@@ -420,22 +489,39 @@ export function VideoPreview() {
             />
           )}
 
-          {/* Overlays de Imágenes / Logos / Freeze Frame (I1) */}
-          {activeImages.map((img) => (
-            <img
-              key={img.id}
-              src={img.previewUrl}
-              alt={img.name}
-              draggable={false}
-              className="absolute pointer-events-none z-20 -translate-x-1/2 -translate-y-1/2 rounded-sm"
-              style={{
-                left: `${img.x}%`,
-                top: `${img.y}%`,
-                width: `${img.scale}%`,
-                opacity: img.opacity,
-              }}
-            />
-          ))}
+          {/* Guías magnéticas centrales estilo Figma al arrastrar capas */}
+          {snapGuides.x && (
+            <div className="absolute left-1/2 top-0 bottom-0 w-px bg-cyan-400 shadow-[0_0_8px_#22d3ee] pointer-events-none z-40" />
+          )}
+          {snapGuides.y && (
+            <div className="absolute top-1/2 left-0 right-0 h-px bg-cyan-400 shadow-[0_0_8px_#22d3ee] pointer-events-none z-40" />
+          )}
+
+          {/* Imágenes / Logos arrastrables directo en el lienzo (I1) */}
+          {activeImages.map((img) => {
+            const isSel = img.id === selectedImageId;
+            return (
+              <img
+                key={img.id}
+                src={img.previewUrl}
+                alt={img.name}
+                draggable={false}
+                onMouseDown={(e) => startStageDrag(e, "image", img.id, img.x, img.y)}
+                className={`absolute z-20 -translate-x-1/2 -translate-y-1/2 rounded-sm cursor-move transition-shadow ${
+                  isSel
+                    ? "ring-2 ring-cyan-400 shadow-[0_0_0_1px_rgba(34,211,238,0.5)]"
+                    : "hover:ring-1 hover:ring-white/50"
+                }`}
+                style={{
+                  left: `${img.x}%`,
+                  top: `${img.y}%`,
+                  width: `${img.scale}%`,
+                  opacity: img.opacity,
+                }}
+                title="Arrastra para mover sobre el video"
+              />
+            );
+          })}
 
           {/* Guías de zona segura */}
           {showSafeArea && (
@@ -448,7 +534,7 @@ export function VideoPreview() {
             </div>
           )}
 
-          {/* Overlays de texto avanzados (T1) */}
+          {/* Textos arrastrables directo en el lienzo (T1) */}
           {activeOverlays.map((ov) => {
             const elapsed = currentTime - ov.startTime;
             let animOpacity = 1;
@@ -460,18 +546,29 @@ export function VideoPreview() {
               animOpacity = p;
               animScale = 0.7 + 0.3 * p;
             }
+            const isSel = ov.id === selectedOverlayId;
             return (
               <div
                 key={ov.id}
-                className={`absolute left-1/2 -translate-x-1/2 px-3 py-1.5 rounded font-bold text-center pointer-events-none max-w-[88%] whitespace-pre-wrap z-30 ${posClass[ov.position]} ${fontClass[ov.fontFamily]}`}
+                onMouseDown={(e) =>
+                  startStageDrag(e, "text", ov.id, ov.x ?? 50, ov.y ?? 84)
+                }
+                className={`absolute px-3 py-1.5 rounded font-bold text-center max-w-[88%] whitespace-pre-wrap z-30 cursor-move ${fontClass[ov.fontFamily]} ${
+                  isSel
+                    ? "ring-2 ring-cyan-400"
+                    : "hover:ring-1 hover:ring-white/60"
+                }`}
                 style={{
+                  left: `${ov.x ?? 50}%`,
+                  top: `${ov.y ?? 84}%`,
                   color: ov.color,
                   fontSize: `${Math.max(14, Math.round(ov.fontSize * 0.42))}px`,
                   backgroundColor: `rgba(0, 0, 0, ${ov.bgOpacity})`,
                   textShadow: "0 2px 6px rgba(0,0,0,0.85)",
                   opacity: animOpacity,
-                  transform: `translateX(-50%) scale(${animScale})`,
+                  transform: `translate(-50%, -50%) scale(${animScale})`,
                 }}
+                title="Arrastra para mover el texto libremente"
               >
                 {ov.text}
               </div>
@@ -495,14 +592,14 @@ export function VideoPreview() {
               setCurrentTime(0);
             }}
             className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition cursor-pointer"
-            title="Inicio"
+            title="Ir al inicio"
           >
             <RotateCcw className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={() => setCurrentTime(currentTime - 1)}
             className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition cursor-pointer"
-            title="-1s"
+            title="-1 segundo"
           >
             <SkipBack className="w-3.5 h-3.5" />
           </button>
@@ -521,7 +618,7 @@ export function VideoPreview() {
           <button
             onClick={() => setCurrentTime(currentTime + 1)}
             className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition cursor-pointer"
-            title="+1s"
+            title="+1 segundo"
           >
             <SkipForward className="w-3.5 h-3.5" />
           </button>

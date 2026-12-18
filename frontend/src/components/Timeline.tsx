@@ -1,7 +1,8 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AudioLines,
   Bookmark,
+  Copy,
   Eye,
   EyeOff,
   Image as ImageIcon,
@@ -10,12 +11,11 @@ import {
   Maximize2,
   MousePointer2,
   Music,
-  Redo2,
+  Rewind,
   Scissors,
   Sparkles,
   Trash2,
   Type,
-  Undo2,
   Unlock,
   Volume2,
   VolumeX,
@@ -30,6 +30,14 @@ import {
 } from "../store/useEditorStore";
 import { AudioTrackId } from "../types/editor";
 import { createLocalAssetFromFile, detectMediaKind } from "../utils/media";
+
+interface ContextMenuState {
+  x: number;
+  y: number;
+  kind: "video" | "audio" | "image" | "text";
+  id: string;
+  atTime: number;
+}
 
 export function Timeline() {
   const {
@@ -48,8 +56,6 @@ export function Timeline() {
     zoom,
     snapEnabled,
     activeTool,
-    past,
-    future,
     setZoom,
     setSnapEnabled,
     setActiveTool,
@@ -67,6 +73,8 @@ export function Timeline() {
     extractAudioFromClip,
     splitAtTime,
     reorderClip,
+    duplicateClip,
+    duplicateAudioClip,
     deleteClip,
     deleteAudioClip,
     deleteImageOverlay,
@@ -78,13 +86,18 @@ export function Timeline() {
     updateAudioClip,
     updateImageOverlay,
     updateOverlay,
-    undo,
-    redo,
   } = useEditorStore();
 
   const tracksRef = useRef<HTMLDivElement>(null);
   const [draggedVideoIdx, setDraggedVideoIdx] = useState<number | null>(null);
   const [hoverTrack, setHoverTrack] = useState<string | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+
+  useEffect(() => {
+    const close = () => setCtxMenu(null);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, []);
 
   const totalDuration = useMemo(
     () => getTotalTimelineDuration(clips, audioClips, overlays, imageOverlays),
@@ -183,6 +196,7 @@ export function Timeline() {
     track: AudioTrackId,
     initialTimelineStart: number
   ) => {
+    if (e.button !== 0) return;
     if (activeTool === "razor") {
       e.stopPropagation();
       selectAudio(audioId);
@@ -243,6 +257,7 @@ export function Timeline() {
     initialStart: number,
     initialEnd: number
   ) => {
+    if (e.button !== 0) return;
     e.stopPropagation();
     selectOverlay(ovId);
     if (tracks.T1.locked) return;
@@ -288,6 +303,7 @@ export function Timeline() {
     initialStart: number,
     initialEnd: number
   ) => {
+    if (e.button !== 0) return;
     e.stopPropagation();
     selectImage(imgId);
     if (tracks.I1.locked) return;
@@ -375,6 +391,23 @@ export function Timeline() {
     setZoom((el.clientWidth - 60) / Math.max(5, totalDuration));
   };
 
+  const handleDeleteSelected = () => {
+    if (selectedClipId) deleteClip(selectedClipId);
+    else if (selectedAudioId) deleteAudioClip(selectedAudioId);
+    else if (selectedImageId) deleteImageOverlay(selectedImageId);
+    else if (selectedOverlayId) deleteOverlay(selectedOverlayId);
+  };
+
+  const handleDuplicateSelected = () => {
+    if (selectedClipId) duplicateClip(selectedClipId);
+    else if (selectedAudioId) duplicateAudioClip(selectedAudioId);
+  };
+
+  const selectedVideoClip = clips.find((c) => c.id === selectedClipId) || null;
+  const hasAnySelection = Boolean(
+    selectedClipId || selectedAudioId || selectedImageId || selectedOverlayId
+  );
+
   const tickStep = zoom >= 70 ? 1 : zoom >= 30 ? 2 : 5;
   const ticks: number[] = [];
   for (let s = 0; s <= rulerDuration; s += tickStep) ticks.push(s);
@@ -392,7 +425,7 @@ export function Timeline() {
         }}
         onDragLeave={() => setHoverTrack(null)}
         onDrop={(e) => handleTrackDrop(e, trackId)}
-        className={`h-12 border-b border-zinc-800/70 relative transition ${
+        className={`h-11 border-b border-zinc-800/70 relative transition ${
           hoverTrack === trackId
             ? "bg-emerald-500/10 ring-1 ring-inset ring-emerald-400/50"
             : "bg-[#0b0e0d]"
@@ -416,6 +449,17 @@ export function Timeline() {
               onMouseDown={(e) =>
                 startAudioMove(e, aclip.id, trackId, aclip.timelineStart)
               }
+              onContextMenu={(e) => {
+                e.preventDefault();
+                selectAudio(aclip.id);
+                setCtxMenu({
+                  x: e.clientX,
+                  y: e.clientY,
+                  kind: "audio",
+                  id: aclip.id,
+                  atTime: clientXToTime(e.clientX),
+                });
+              }}
               className={`absolute top-1 bottom-1 rounded-md border overflow-hidden select-none transition ${
                 activeTool === "razor"
                   ? "cursor-crosshair"
@@ -479,156 +523,180 @@ export function Timeline() {
   };
 
   return (
-    <section className="h-80 border-t border-zinc-800 bg-[#0b0b0e] flex flex-col shrink-0 select-none">
-      {/* Barra de herramientas Pro */}
-      <div className="h-10 border-b border-zinc-800/90 px-3 flex items-center justify-between gap-2 bg-[#0e0e12] overflow-x-auto">
-        <div className="flex items-center gap-1 shrink-0">
-          <div className="flex items-center bg-zinc-950 border border-zinc-800 rounded-md p-0.5">
+    <section className="h-[330px] border-t border-zinc-800 bg-[#0b0b0e] flex flex-col shrink-0 select-none relative">
+      {/* NUEVA BARRA DE HERRAMIENTAS: Botones cuadrados/rectangulares con ICONO + NOMBRE SIEMPRE VISIBLE organizados en 4 grupos */}
+      <div className="min-h-[60px] border-b border-zinc-800/90 px-3 py-1.5 flex items-center justify-between gap-3 bg-[#0e0e13] overflow-x-auto shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
+          {/* GRUPO 1: MODO */}
+          <div className="flex items-center gap-1 bg-zinc-950/80 border border-zinc-800/90 rounded-xl p-1">
             <button
               onClick={() => setActiveTool("select")}
-              className={`inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded transition cursor-pointer ${
+              className={`min-w-[58px] h-[44px] px-2 rounded-lg flex flex-col items-center justify-center gap-1 border transition cursor-pointer ${
                 activeTool === "select"
-                  ? "bg-zinc-800 text-cyan-300 font-medium"
-                  : "text-zinc-400 hover:text-zinc-200"
+                  ? "bg-cyan-500/15 border-cyan-500/50 text-cyan-300"
+                  : "bg-transparent border-transparent text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
               }`}
-              title="Mover (V)"
+              title="Seleccionar y mover clips (Tecla V)"
             >
               <MousePointer2 className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Mover</span>
+              <span className="text-[10px] font-medium leading-none">Mover</span>
             </button>
+
             <button
               onClick={() => setActiveTool("razor")}
-              className={`inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded transition cursor-pointer ${
+              className={`min-w-[60px] h-[44px] px-2 rounded-lg flex flex-col items-center justify-center gap-1 border transition cursor-pointer ${
                 activeTool === "razor"
-                  ? "bg-rose-500/20 text-rose-300 font-medium"
-                  : "text-zinc-400 hover:text-zinc-200"
+                  ? "bg-rose-500/20 border-rose-500/50 text-rose-300"
+                  : "bg-transparent border-transparent text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
               }`}
-              title="Cuchilla: clic sobre clip para cortar (C)"
+              title="Herramienta Cuchilla: clic sobre clip para cortar (Tecla C)"
             >
               <Scissors className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Cuchilla</span>
+              <span className="text-[10px] font-medium leading-none">Cuchilla</span>
             </button>
           </div>
 
-          <button
-            onClick={() => splitAtTime()}
-            disabled={clips.length === 0 && audioClips.length === 0}
-            className="inline-flex items-center gap-1 text-[11px] bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 px-2 py-1 rounded-md cursor-pointer disabled:opacity-35"
-            title="Dividir en el cabezal (S)"
-          >
-            <Scissors className="w-3.5 h-3.5 text-cyan-400" />
-            <span>Dividir (S)</span>
-          </button>
+          {/* GRUPO 2: EDICIÓN DE CLIP */}
+          <div className="flex items-center gap-1 bg-zinc-950/80 border border-zinc-800/90 rounded-xl p-1">
+            <button
+              onClick={() => splitAtTime()}
+              disabled={clips.length === 0 && audioClips.length === 0}
+              className="min-w-[58px] h-[44px] px-2.5 rounded-lg flex flex-col items-center justify-center gap-1 bg-zinc-900/70 hover:bg-zinc-800 border border-zinc-800/80 text-zinc-200 transition cursor-pointer disabled:opacity-35"
+              title="Dividir en el cabezal (Tecla S)"
+            >
+              <Scissors className="w-3.5 h-3.5 text-cyan-400" />
+              <span className="text-[10px] font-medium leading-none">Dividir</span>
+            </button>
 
-          <button
-            onClick={() => selectedClipId && extractAudioFromClip(selectedClipId)}
-            disabled={!selectedClipId}
-            className="inline-flex items-center gap-1 text-[11px] bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 px-2 py-1 rounded-md cursor-pointer disabled:opacity-30"
-            title="Extraer el audio del clip de video seleccionado a A1/A2"
-          >
-            <AudioLines className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">Extraer Audio</span>
-          </button>
+            <button
+              onClick={() => selectedClipId && extractAudioFromClip(selectedClipId)}
+              disabled={!selectedClipId}
+              className="min-w-[78px] h-[44px] px-2.5 rounded-lg flex flex-col items-center justify-center gap-1 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 transition cursor-pointer disabled:opacity-30"
+              title="Separar audio del clip de video seleccionado a pista A1/A2"
+            >
+              <AudioLines className="w-3.5 h-3.5" />
+              <span className="text-[10px] font-medium leading-none">Extraer Audio</span>
+            </button>
 
-          <button
-            onClick={() => addTextOverlay()}
-            className="inline-flex items-center gap-1 text-[11px] bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 px-2 py-1 rounded-md cursor-pointer"
-            title="Agregar texto o subtítulo"
-          >
-            <Type className="w-3.5 h-3.5 text-amber-400" />
-            <span>+ Texto</span>
-          </button>
+            <button
+              onClick={handleDuplicateSelected}
+              disabled={!selectedClipId && !selectedAudioId}
+              className="min-w-[60px] h-[44px] px-2.5 rounded-lg flex flex-col items-center justify-center gap-1 bg-zinc-900/70 hover:bg-zinc-800 border border-zinc-800/80 text-zinc-200 transition cursor-pointer disabled:opacity-30"
+              title="Duplicar clip seleccionado"
+            >
+              <Copy className="w-3.5 h-3.5 text-zinc-300" />
+              <span className="text-[10px] font-medium leading-none">Duplicar</span>
+            </button>
 
-          <button
-            onClick={() => addMarker()}
-            className="inline-flex items-center gap-1 text-[11px] bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 px-2 py-1 rounded-md cursor-pointer"
-            title="Añadir marcador en el cabezal (M)"
-          >
-            <Bookmark className="w-3.5 h-3.5 text-cyan-400" />
-            <span className="hidden lg:inline">Marcador (M)</span>
-          </button>
+            <button
+              onClick={() =>
+                selectedVideoClip &&
+                updateClip(
+                  selectedVideoClip.id,
+                  { reverse: !selectedVideoClip.reverse },
+                  true
+                )
+              }
+              disabled={!selectedVideoClip}
+              className={`min-w-[58px] h-[44px] px-2.5 rounded-lg flex flex-col items-center justify-center gap-1 border transition cursor-pointer disabled:opacity-30 ${
+                selectedVideoClip?.reverse
+                  ? "bg-indigo-500/20 border-indigo-400/50 text-indigo-200"
+                  : "bg-zinc-900/70 hover:bg-zinc-800 border-zinc-800/80 text-zinc-200"
+              }`}
+              title="Invertir reproducción del video seleccionado"
+            >
+              <Rewind className="w-3.5 h-3.5 text-indigo-400" />
+              <span className="text-[10px] font-medium leading-none">Reversa</span>
+            </button>
 
-          <button
-            onClick={() => {
-              if (selectedClipId) deleteClip(selectedClipId);
-              else if (selectedAudioId) deleteAudioClip(selectedAudioId);
-              else if (selectedImageId) deleteImageOverlay(selectedImageId);
-              else if (selectedOverlayId) deleteOverlay(selectedOverlayId);
-            }}
-            disabled={
-              !selectedClipId &&
-              !selectedAudioId &&
-              !selectedImageId &&
-              !selectedOverlayId
-            }
-            className="p-1.5 rounded-md bg-zinc-900 hover:bg-rose-500/20 border border-zinc-800 text-zinc-300 hover:text-rose-300 cursor-pointer disabled:opacity-30"
-            title="Eliminar seleccionado (Supr)"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-          </button>
+            <button
+              onClick={handleDeleteSelected}
+              disabled={!hasAnySelection}
+              className="min-w-[60px] h-[44px] px-2.5 rounded-lg flex flex-col items-center justify-center gap-1 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-300 transition cursor-pointer disabled:opacity-30"
+              title="Eliminar elemento seleccionado (Supr)"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span className="text-[10px] font-medium leading-none">Eliminar</span>
+            </button>
+          </div>
 
-          <div className="w-px h-4 bg-zinc-800 mx-0.5" />
+          {/* GRUPO 3: ESCENA */}
+          <div className="flex items-center gap-1 bg-zinc-950/80 border border-zinc-800/90 rounded-xl p-1">
+            <button
+              onClick={() => addTextOverlay()}
+              className="min-w-[58px] h-[44px] px-2.5 rounded-lg flex flex-col items-center justify-center gap-1 bg-zinc-900/70 hover:bg-zinc-800 border border-zinc-800/80 text-zinc-200 transition cursor-pointer"
+              title="Insertar texto rápido en el cabezal"
+            >
+              <Type className="w-3.5 h-3.5 text-amber-400" />
+              <span className="text-[10px] font-medium leading-none">+ Texto</span>
+            </button>
 
-          <button
-            onClick={undo}
-            disabled={past.length === 0}
-            className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 disabled:opacity-30 cursor-pointer"
-            title="Deshacer (Ctrl+Z)"
-          >
-            <Undo2 className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={redo}
-            disabled={future.length === 0}
-            className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 disabled:opacity-30 cursor-pointer"
-            title="Rehacer (Ctrl+Y)"
-          >
-            <Redo2 className="w-3.5 h-3.5" />
-          </button>
+            <button
+              onClick={() => addMarker()}
+              className="min-w-[64px] h-[44px] px-2.5 rounded-lg flex flex-col items-center justify-center gap-1 bg-zinc-900/70 hover:bg-zinc-800 border border-zinc-800/80 text-zinc-200 transition cursor-pointer"
+              title="Insertar marcador de ritmo (Tecla M)"
+            >
+              <Bookmark className="w-3.5 h-3.5 text-cyan-400" />
+              <span className="text-[10px] font-medium leading-none">Marcador</span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        {/* GRUPO 4: VISTA Y ZOOM */}
+        <div className="flex items-center gap-1.5 bg-zinc-950/80 border border-zinc-800/90 rounded-xl p-1 shrink-0">
           <button
             onClick={() => setSnapEnabled(!snapEnabled)}
-            className={`inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-md border transition cursor-pointer ${
+            className={`min-w-[54px] h-[44px] px-2 rounded-lg flex flex-col items-center justify-center gap-1 border transition cursor-pointer ${
               snapEnabled
-                ? "bg-cyan-500/15 border-cyan-500/40 text-cyan-300"
-                : "bg-zinc-900 border-zinc-800 text-zinc-500"
+                ? "bg-cyan-500/15 border-cyan-500/50 text-cyan-300"
+                : "bg-transparent border-transparent text-zinc-500 hover:text-zinc-300"
             }`}
-            title="Imán (snapping)"
+            title="Imán magnético de alineación"
           >
             <Magnet className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">Imán</span>
+            <span className="text-[10px] font-medium leading-none">Imán</span>
           </button>
 
-          <div className="flex items-center gap-1">
-            <button
-              onClick={() => setZoom(zoom - 12)}
-              className="p-1 rounded text-zinc-400 hover:text-zinc-100 cursor-pointer"
-            >
-              <ZoomOut className="w-3.5 h-3.5" />
-            </button>
-            <input
-              type="range"
-              min={14}
-              max={160}
-              value={zoom}
-              onChange={(e) => setZoom(Number(e.target.value))}
-              className="w-20 accent-cyan-500"
-            />
-            <button
-              onClick={() => setZoom(zoom + 12)}
-              className="p-1 rounded text-zinc-400 hover:text-zinc-100 cursor-pointer"
-            >
-              <ZoomIn className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={handleFitZoom}
-              className="p-1 rounded text-zinc-400 hover:text-zinc-100 cursor-pointer"
-              title="Ajustar zoom al proyecto"
-            >
-              <Maximize2 className="w-3.5 h-3.5" />
-            </button>
+          <button
+            onClick={handleFitZoom}
+            className="min-w-[56px] h-[44px] px-2 rounded-lg flex flex-col items-center justify-center gap-1 bg-zinc-900/70 hover:bg-zinc-800 border border-zinc-800/80 text-zinc-200 transition cursor-pointer"
+            title="Ajustar timeline al ancho visible"
+          >
+            <Maximize2 className="w-3.5 h-3.5 text-zinc-300" />
+            <span className="text-[10px] font-medium leading-none">Ajustar</span>
+          </button>
+
+          <div className="flex flex-col justify-center px-2 gap-0.5">
+            <div className="flex items-center justify-between text-[9px] text-zinc-500 font-semibold uppercase">
+              <span>Zoom</span>
+              <span className="font-mono text-cyan-400">
+                {Math.round((zoom / 42) * 100)}%
+              </span>
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => setZoom(zoom - 12)}
+                className="text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                title="Alejar zoom"
+              >
+                <ZoomOut className="w-3 h-3" />
+              </button>
+              <input
+                type="range"
+                min={14}
+                max={160}
+                value={zoom}
+                onChange={(e) => setZoom(Number(e.target.value))}
+                className="w-20 accent-cyan-500"
+              />
+              <button
+                onClick={() => setZoom(zoom + 12)}
+                className="text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                title="Acercar zoom"
+              >
+                <ZoomIn className="w-3 h-3" />
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -667,7 +735,7 @@ export function Timeline() {
             </div>
           </div>
 
-          <div className="h-10 border-b border-zinc-800/70 px-2.5 flex items-center justify-between">
+          <div className="h-9 border-b border-zinc-800/70 px-2.5 flex items-center justify-between">
             <span className="font-semibold text-fuchsia-400/90">I1 · Imagen</span>
             <div className="flex items-center gap-0.5">
               <button
@@ -729,7 +797,7 @@ export function Timeline() {
             </div>
           </div>
 
-          <div className="h-12 border-b border-zinc-800/70 px-2.5 flex items-center justify-between">
+          <div className="h-11 border-b border-zinc-800/70 px-2.5 flex items-center justify-between">
             <span className="font-semibold text-emerald-400/90">A1 · Música</span>
             <div className="flex items-center gap-0.5">
               <button
@@ -755,7 +823,7 @@ export function Timeline() {
             </div>
           </div>
 
-          <div className="h-12 border-b border-zinc-800/70 px-2.5 flex items-center justify-between">
+          <div className="h-11 border-b border-zinc-800/70 px-2.5 flex items-center justify-between">
             <span className="font-semibold text-teal-400/90">A2 · Voz/SFX</span>
             <div className="flex items-center gap-0.5">
               <button
@@ -834,6 +902,17 @@ export function Timeline() {
                   <div
                     key={ov.id}
                     onMouseDown={(e) => startOverlayMove(e, ov.id, ov.startTime, ov.endTime)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      selectOverlay(ov.id);
+                      setCtxMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        kind: "text",
+                        id: ov.id,
+                        atTime: clientXToTime(e.clientX),
+                      });
+                    }}
                     className={`absolute top-1 bottom-1 rounded-md px-2 flex items-center text-[11px] font-medium truncate border transition cursor-grab active:cursor-grabbing ${
                       selected
                         ? "bg-amber-500/40 border-white text-amber-50 ring-1 ring-white"
@@ -855,7 +934,7 @@ export function Timeline() {
               })}
             </div>
 
-            {/* Pista I1: Imágenes / Logos / Freeze Frame */}
+            {/* Pista I1: Imágenes / Logos */}
             <div
               onDragOver={(e) => {
                 e.preventDefault();
@@ -863,7 +942,7 @@ export function Timeline() {
               }}
               onDragLeave={() => setHoverTrack(null)}
               onDrop={(e) => handleTrackDrop(e, "I1")}
-              className={`h-10 border-b border-zinc-800/70 relative transition ${
+              className={`h-9 border-b border-zinc-800/70 relative transition ${
                 hoverTrack === "I1"
                   ? "bg-fuchsia-500/15 ring-1 ring-inset ring-fuchsia-400/50"
                   : "bg-[#100c14]"
@@ -871,7 +950,7 @@ export function Timeline() {
             >
               {imageOverlays.length === 0 && (
                 <div className="absolute inset-0 flex items-center pl-4 text-[10px] text-zinc-700 pointer-events-none">
-                  Arrastra aquí logos, imágenes PNG o usa «Congelar» en el monitor
+                  Arrastra aquí logos, imágenes PNG o usa «Congelar» en el lienzo
                 </div>
               )}
               {imageOverlays.map((img) => {
@@ -882,6 +961,17 @@ export function Timeline() {
                   <div
                     key={img.id}
                     onMouseDown={(e) => startImageMove(e, img.id, img.startTime, img.endTime)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      selectImage(img.id);
+                      setCtxMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        kind: "image",
+                        id: img.id,
+                        atTime: clientXToTime(e.clientX),
+                      });
+                    }}
                     className={`absolute top-1 bottom-1 rounded-md px-2 flex items-center gap-1.5 text-[11px] font-medium truncate border transition cursor-grab active:cursor-grabbing ${
                       selected
                         ? "bg-fuchsia-600/55 border-white text-white ring-1 ring-white"
@@ -920,7 +1010,7 @@ export function Timeline() {
             >
               {positionedClips.length === 0 && (
                 <div className="absolute inset-0 flex items-center pl-4 text-[11px] text-zinc-600 pointer-events-none">
-                  Arrastra aquí tus clips de video desde tu PC o desde la Bandeja de Medios
+                  Arrastra aquí tus clips de video desde tu PC o desde Medios
                 </div>
               )}
 
@@ -958,6 +1048,17 @@ export function Timeline() {
                       } else {
                         selectClip(clip.id);
                       }
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      selectClip(clip.id);
+                      setCtxMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        kind: "video",
+                        id: clip.id,
+                        atTime: clientXToTime(e.clientX),
+                      });
                     }}
                     className={`absolute top-1 bottom-1 rounded-lg border bg-gradient-to-b overflow-hidden flex flex-col justify-between px-2.5 py-1 transition ${
                       clip.color
@@ -1011,7 +1112,7 @@ export function Timeline() {
             {renderAudioTrack("A1")}
             {renderAudioTrack("A2")}
 
-            {/* Cabezal (Playhead) */}
+            {/* Cabezal */}
             <div
               className="absolute top-0 bottom-0 w-[2px] bg-rose-500 pointer-events-none z-30 shadow-[0_0_8px_rgba(244,63,94,0.8)]"
               style={{ left: `${currentTime * zoom}px` }}
@@ -1021,6 +1122,71 @@ export function Timeline() {
           </div>
         </div>
       </div>
+
+      {/* Menú contextual con clic derecho estilo Premiere / Figma */}
+      {ctxMenu && (
+        <div
+          style={{
+            left: `${Math.min(ctxMenu.x, window.innerWidth - 200)}px`,
+            top: `${Math.min(ctxMenu.y, window.innerHeight - 220)}px`,
+          }}
+          className="fixed z-50 w-48 rounded-xl border border-zinc-700/80 bg-zinc-950/95 backdrop-blur-md shadow-2xl p-1 text-xs"
+        >
+          {(ctxMenu.kind === "video" || ctxMenu.kind === "audio") && (
+            <button
+              onClick={() => splitAtTime(ctxMenu.atTime)}
+              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+            >
+              <Scissors className="w-3.5 h-3.5 text-cyan-400" /> Dividir aquí
+            </button>
+          )}
+          {ctxMenu.kind === "video" && (
+            <>
+              <button
+                onClick={() => extractAudioFromClip(ctxMenu.id)}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-emerald-300 hover:bg-zinc-800 cursor-pointer"
+              >
+                <AudioLines className="w-3.5 h-3.5" /> Extraer audio
+              </button>
+              <button
+                onClick={() => duplicateClip(ctxMenu.id)}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" /> Duplicar clip
+              </button>
+              <button
+                onClick={() => {
+                  const target = clips.find((c) => c.id === ctxMenu.id);
+                  if (target) updateClip(target.id, { muted: !target.muted }, true);
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              >
+                <VolumeX className="w-3.5 h-3.5" /> Silenciar / Activar
+              </button>
+            </>
+          )}
+          {ctxMenu.kind === "audio" && (
+            <button
+              onClick={() => duplicateAudioClip(ctxMenu.id)}
+              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5" /> Duplicar audio
+            </button>
+          )}
+          <div className="my-1 border-t border-zinc-800" />
+          <button
+            onClick={() => {
+              if (ctxMenu.kind === "video") deleteClip(ctxMenu.id);
+              else if (ctxMenu.kind === "audio") deleteAudioClip(ctxMenu.id);
+              else if (ctxMenu.kind === "image") deleteImageOverlay(ctxMenu.id);
+              else deleteOverlay(ctxMenu.id);
+            }}
+            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-rose-400 hover:bg-rose-500/15 cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" /> Eliminar
+          </button>
+        </div>
+      )}
     </section>
   );
 }
