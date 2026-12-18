@@ -924,13 +924,20 @@ export function VideoPreview() {
     const tx = clip.posX + transX;
     const ty = clip.posY;
 
-    // Cuando NO estamos editando el recorte, ampliar y centrar visualmente la zona recortada
-    // para que la vista previa coincida con el encuadre real que renderiza FFmpeg
-    const cwRatio = Math.max(0.2, 1 - (clip.cropLeft + clip.cropRight) / 100);
-    const chRatio = Math.max(0.2, 1 - (clip.cropTop + clip.cropBottom) / 100);
+    // Cuando NO estamos editando el recorte, ajustar el escalado de la zona recortada:
+    // - En "cover": llena el marco completo.
+    // - En "contain" / "blur-fill": escala suavemente por el ancho recortado (1 / cwRatio)
+    //   para mantener el gameplay CENTRADO con todo el entorno y efectos visibles, sin zoom excesivo.
+    const cwRatio = Math.max(0.35, 1 - (clip.cropLeft + clip.cropRight) / 100);
+    const chRatio = Math.max(0.35, 1 - (clip.cropTop + clip.cropBottom) / 100);
     const hasCrop =
       clip.cropTop > 0 || clip.cropBottom > 0 || clip.cropLeft > 0 || clip.cropRight > 0;
-    const cropZoom = !cropMode && hasCrop ? Math.min(2.8, Math.max(1 / cwRatio, 1 / chRatio)) : 1;
+    const cropZoom =
+      !cropMode && hasCrop
+        ? clip.fitMode === "cover"
+          ? Math.min(2.2, Math.max(1 / cwRatio, 1 / chRatio))
+          : Math.min(1.65, 1 / cwRatio)
+        : 1;
     const cropShiftX = !cropMode && hasCrop ? ((clip.cropRight - clip.cropLeft) / 2) * cropZoom : 0;
     const cropShiftY = !cropMode && hasCrop ? ((clip.cropBottom - clip.cropTop) / 2) * cropZoom : 0;
 
@@ -1409,18 +1416,18 @@ export function VideoPreview() {
                     updateClip(
                       activeHit.clip.id,
                       {
-                        cropTop: 14,
-                        cropBottom: 16,
-                        cropLeft: 26,
-                        cropRight: 26,
-                        fitMode: "cover",
+                        cropTop: 10,
+                        cropBottom: 15,
+                        cropLeft: 12,
+                        cropRight: 10,
+                        fitMode: "blur-fill",
                       },
                       true
                     )
                   }
                   className="px-2 py-0.5 rounded bg-indigo-500/30 hover:bg-indigo-500/45 border border-indigo-400/50 text-indigo-200 font-semibold cursor-pointer whitespace-nowrap"
                 >
-                  Sin HUD Gaming
+                  Sin HUD Centrado
                 </button>
                 <button
                   onClick={() =>
