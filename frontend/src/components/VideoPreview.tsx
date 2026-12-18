@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
+  Check,
   Columns2,
+  Crop,
   Grid,
   Loader2,
   Maximize2,
@@ -65,6 +67,8 @@ export function VideoPreview() {
     selectOverlay,
     selectImage,
     selectVideoOverlay,
+    selectClip,
+    updateClip,
     updateOverlay,
     updateImageOverlay,
     updateVideoOverlay,
@@ -689,7 +693,127 @@ export function VideoPreview() {
 
   const [compareMode, setCompareMode] = useState(false);
   const [compareSplit, setCompareSplit] = useState(50);
+  const [cropMode, setCropMode] = useState(false);
   const compareCanvasRef = useRef<HTMLCanvasElement>(null);
+
+  // Recorte interactivo directamente sobre el lienzo (8 manijas: 4 bordes + 4 esquinas)
+  const startCropDrag = (
+    e: React.MouseEvent,
+    handle: "t" | "b" | "l" | "r" | "tl" | "tr" | "bl" | "br"
+  ) => {
+    if (!activeHit) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const stage = stageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    const { clip } = activeHit;
+    const init = {
+      top: clip.cropTop,
+      bottom: clip.cropBottom,
+      left: clip.cropLeft,
+      right: clip.cropRight,
+    };
+    const startX = e.clientX;
+    const startY = e.clientY;
+    selectClip(clip.id);
+
+    const onMove = (ev: MouseEvent) => {
+      const dxPct = ((ev.clientX - startX) / rect.width) * 100;
+      const dyPct = ((ev.clientY - startY) / rect.height) * 100;
+      const patch: Partial<typeof clip> = {};
+
+      if (handle.includes("t")) {
+        patch.cropTop = Math.round(
+          Math.max(0, Math.min(45, Math.min(90 - init.bottom, init.top + dyPct)))
+        );
+      }
+      if (handle.includes("b")) {
+        patch.cropBottom = Math.round(
+          Math.max(0, Math.min(45, Math.min(90 - init.top, init.bottom - dyPct)))
+        );
+      }
+      if (handle.includes("l")) {
+        patch.cropLeft = Math.round(
+          Math.max(0, Math.min(45, Math.min(90 - init.right, init.left + dxPct)))
+        );
+      }
+      if (handle.includes("r")) {
+        patch.cropRight = Math.round(
+          Math.max(0, Math.min(45, Math.min(90 - init.left, init.right - dxPct)))
+        );
+      }
+      updateClip(clip.id, patch);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  // Arrastre interactivo del video V1 sobre el lienzo (Pan X / Y)
+  const startVideoPanDrag = (e: React.MouseEvent) => {
+    if (!activeHit || cropMode || e.button !== 0) return;
+    if (e.target !== e.currentTarget) return;
+    e.preventDefault();
+    const stage = stageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    const { clip } = activeHit;
+    const initX = clip.posX;
+    const initY = clip.posY;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    selectClip(clip.id);
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ((ev.clientX - startX) / rect.width) * 100;
+      const dy = ((ev.clientY - startY) / rect.height) * 100;
+      let nx = Math.max(-50, Math.min(50, Math.round(initX + dx)));
+      let ny = Math.max(-50, Math.min(50, Math.round(initY + dy)));
+      const snapX = Math.abs(nx) < 3;
+      const snapY = Math.abs(ny) < 3;
+      if (snapX) nx = 0;
+      if (snapY) ny = 0;
+      setSnapGuides({ x: snapX, y: snapY });
+      updateClip(clip.id, { posX: nx, posY: ny });
+    };
+
+    const onUp = () => {
+      setSnapGuides({ x: false, y: false });
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  // Redimensionar texto T1 arrastrando la esquina inferior derecha
+  const startTextResize = (
+    e: React.MouseEvent,
+    id: string,
+    initFontSize: number
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    selectOverlay(id);
+    const startX = e.clientX;
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.round(
+        Math.max(20, Math.min(140, initFontSize + (ev.clientX - startX) * 0.45))
+      );
+      updateOverlay(id, { fontSize: next });
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   // Dibuja el fotograma ORIGINAL sin filtros en el lado izquierdo cuando Comparar está activo
   useEffect(() => {
@@ -800,6 +924,16 @@ export function VideoPreview() {
     const tx = clip.posX + transX;
     const ty = clip.posY;
 
+    // Cuando NO estamos editando el recorte, ampliar y centrar visualmente la zona recortada
+    // para que la vista previa coincida con el encuadre real que renderiza FFmpeg
+    const cwRatio = Math.max(0.2, 1 - (clip.cropLeft + clip.cropRight) / 100);
+    const chRatio = Math.max(0.2, 1 - (clip.cropTop + clip.cropBottom) / 100);
+    const hasCrop =
+      clip.cropTop > 0 || clip.cropBottom > 0 || clip.cropLeft > 0 || clip.cropRight > 0;
+    const cropZoom = !cropMode && hasCrop ? Math.min(2.8, Math.max(1 / cwRatio, 1 / chRatio)) : 1;
+    const cropShiftX = !cropMode && hasCrop ? ((clip.cropRight - clip.cropLeft) / 2) * cropZoom : 0;
+    const cropShiftY = !cropMode && hasCrop ? ((clip.cropBottom - clip.cropTop) / 2) * cropZoom : 0;
+
     const qPreset = clip.qualityPreset ?? "none";
     const sharpAmt = clip.sharpness ?? 0;
     const extraContrast =
@@ -835,8 +969,12 @@ export function VideoPreview() {
     videoStyle = {
       filter: filterStr,
       opacity: clip.opacity * transOpacity,
-      clipPath: `inset(${clip.cropTop}% ${clip.cropRight}% ${clip.cropBottom}% ${clip.cropLeft}%)`,
-      transform: `translate(${tx}%, ${ty}%) rotate(${clip.rotation}deg) scale(${sx}, ${sy})`,
+      clipPath: cropMode
+        ? undefined
+        : `inset(${clip.cropTop}% ${clip.cropRight}% ${clip.cropBottom}% ${clip.cropLeft}%)`,
+      transform: cropMode
+        ? `rotate(${clip.rotation}deg)`
+        : `translate(${tx + cropShiftX}%, ${ty + cropShiftY}%) rotate(${clip.rotation}deg) scale(${(sx * cropZoom).toFixed(3)}, ${(sy * cropZoom).toFixed(3)})`,
     };
   }
 
@@ -888,6 +1026,23 @@ export function VideoPreview() {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            onClick={() => {
+              setCompareMode(false);
+              setCropMode((v) => !v);
+            }}
+            disabled={!activeHit}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-semibold transition cursor-pointer disabled:opacity-35 ${
+              cropMode
+                ? "bg-cyan-500 text-zinc-950 border-cyan-400"
+                : "bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-200"
+            }`}
+            title="Recorte interactivo: arrastra los bordes sobre el video para ocultar marcador o HUD"
+          >
+            <Crop className="w-3.5 h-3.5" />
+            <span>{cropMode ? "Terminar recorte" : "Recortar"}</span>
+          </button>
+
           <button
             onClick={handleFreezeFrame}
             disabled={!activeHit}
@@ -959,7 +1114,10 @@ export function VideoPreview() {
       <div className="flex-1 w-full flex items-center justify-center p-3 min-h-0">
         <div
           ref={stageRef}
-          className={`relative viea-stage-dark bg-black rounded-lg overflow-hidden border border-zinc-800 shadow-[0_0_45px_rgba(0,0,0,0.85)] flex items-center justify-center select-none ${frameClass}`}
+          onMouseDown={startVideoPanDrag}
+          className={`relative viea-stage-dark bg-black rounded-lg overflow-hidden border border-zinc-800 shadow-[0_0_45px_rgba(0,0,0,0.85)] flex items-center justify-center select-none ${
+            !cropMode && activeHit ? "cursor-grab active:cursor-grabbing" : ""
+          } ${frameClass}`}
         >
           {/* Fondo Blur Fill (para videos horizontales en formato 9:16 o 1:1 sin barras negras) */}
           {activeHit && !tracks.V1.hidden && activeHit.clip.fitMode === "blur-fill" && (
@@ -1149,6 +1307,143 @@ export function VideoPreview() {
             </div>
           )}
 
+          {/* Marco de Recorte Interactivo (estilo Figma / CapCut) */}
+          {cropMode && activeHit && !tracks.V1.hidden && (
+            <div className="absolute inset-0 z-50">
+              {/* Máscara oscura fuera de la selección */}
+              <div
+                className="absolute left-0 right-0 top-0 bg-black/65 pointer-events-none"
+                style={{ height: `${activeHit.clip.cropTop}%` }}
+              />
+              <div
+                className="absolute left-0 right-0 bottom-0 bg-black/65 pointer-events-none"
+                style={{ height: `${activeHit.clip.cropBottom}%` }}
+              />
+              <div
+                className="absolute left-0 bg-black/65 pointer-events-none"
+                style={{
+                  top: `${activeHit.clip.cropTop}%`,
+                  bottom: `${activeHit.clip.cropBottom}%`,
+                  width: `${activeHit.clip.cropLeft}%`,
+                }}
+              />
+              <div
+                className="absolute right-0 bg-black/65 pointer-events-none"
+                style={{
+                  top: `${activeHit.clip.cropTop}%`,
+                  bottom: `${activeHit.clip.cropBottom}%`,
+                  width: `${activeHit.clip.cropRight}%`,
+                }}
+              />
+
+              {/* Rectángulo activo de selección */}
+              <div
+                className="absolute border-2 border-cyan-400 shadow-[0_0_0_1px_rgba(0,0,0,0.8)]"
+                style={{
+                  top: `${activeHit.clip.cropTop}%`,
+                  bottom: `${activeHit.clip.cropBottom}%`,
+                  left: `${activeHit.clip.cropLeft}%`,
+                  right: `${activeHit.clip.cropRight}%`,
+                }}
+              >
+                {/* Regla de tercios */}
+                <div className="absolute inset-0 pointer-events-none">
+                  <div className="absolute left-1/3 top-0 bottom-0 w-px bg-white/30" />
+                  <div className="absolute left-2/3 top-0 bottom-0 w-px bg-white/30" />
+                  <div className="absolute top-1/3 left-0 right-0 h-px bg-white/30" />
+                  <div className="absolute top-2/3 left-0 right-0 h-px bg-white/30" />
+                </div>
+
+                {/* 4 Bordes arrastrables */}
+                <div
+                  onMouseDown={(e) => startCropDrag(e, "t")}
+                  className="absolute -top-2 left-3 right-3 h-4 cursor-ns-resize flex items-center justify-center"
+                >
+                  <div className="w-10 h-1.5 rounded-full bg-cyan-400 border border-zinc-950" />
+                </div>
+                <div
+                  onMouseDown={(e) => startCropDrag(e, "b")}
+                  className="absolute -bottom-2 left-3 right-3 h-4 cursor-ns-resize flex items-center justify-center"
+                >
+                  <div className="w-10 h-1.5 rounded-full bg-cyan-400 border border-zinc-950" />
+                </div>
+                <div
+                  onMouseDown={(e) => startCropDrag(e, "l")}
+                  className="absolute -left-2 top-3 bottom-3 w-4 cursor-ew-resize flex items-center justify-center"
+                >
+                  <div className="h-10 w-1.5 rounded-full bg-cyan-400 border border-zinc-950" />
+                </div>
+                <div
+                  onMouseDown={(e) => startCropDrag(e, "r")}
+                  className="absolute -right-2 top-3 bottom-3 w-4 cursor-ew-resize flex items-center justify-center"
+                >
+                  <div className="h-10 w-1.5 rounded-full bg-cyan-400 border border-zinc-950" />
+                </div>
+
+                {/* 4 Esquinas arrastrables */}
+                <div
+                  onMouseDown={(e) => startCropDrag(e, "tl")}
+                  className="absolute -top-2 -left-2 w-4 h-4 rounded-sm bg-cyan-400 border-2 border-zinc-950 cursor-nwse-resize"
+                />
+                <div
+                  onMouseDown={(e) => startCropDrag(e, "tr")}
+                  className="absolute -top-2 -right-2 w-4 h-4 rounded-sm bg-cyan-400 border-2 border-zinc-950 cursor-nesw-resize"
+                />
+                <div
+                  onMouseDown={(e) => startCropDrag(e, "bl")}
+                  className="absolute -bottom-2 -left-2 w-4 h-4 rounded-sm bg-cyan-400 border-2 border-zinc-950 cursor-nesw-resize"
+                />
+                <div
+                  onMouseDown={(e) => startCropDrag(e, "br")}
+                  className="absolute -bottom-2 -right-2 w-4 h-4 rounded-sm bg-cyan-400 border-2 border-zinc-950 cursor-nwse-resize"
+                />
+              </div>
+
+              {/* Barra flotante de acciones de recorte */}
+              <div className="viea-keep-white absolute bottom-2 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-zinc-950/90 border border-zinc-700 rounded-xl px-2.5 py-1.5 text-[10px] shadow-xl">
+                <span className="font-mono text-cyan-300 hidden sm:inline">
+                  ↑{activeHit.clip.cropTop}% ↓{activeHit.clip.cropBottom}% ←{activeHit.clip.cropLeft}% →{activeHit.clip.cropRight}%
+                </span>
+                <button
+                  onClick={() =>
+                    updateClip(
+                      activeHit.clip.id,
+                      {
+                        cropTop: 14,
+                        cropBottom: 16,
+                        cropLeft: 26,
+                        cropRight: 26,
+                        fitMode: "cover",
+                      },
+                      true
+                    )
+                  }
+                  className="px-2 py-0.5 rounded bg-indigo-500/30 hover:bg-indigo-500/45 border border-indigo-400/50 text-indigo-200 font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  Sin HUD Gaming
+                </button>
+                <button
+                  onClick={() =>
+                    updateClip(
+                      activeHit.clip.id,
+                      { cropTop: 0, cropBottom: 0, cropLeft: 0, cropRight: 0 },
+                      true
+                    )
+                  }
+                  className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer"
+                >
+                  Reset
+                </button>
+                <button
+                  onClick={() => setCropMode(false)}
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-cyan-400 hover:bg-cyan-300 text-zinc-950 font-bold cursor-pointer"
+                >
+                  <Check className="w-3 h-3" /> Listo
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Textos (T1) */}
           {activeOverlays.map((ov) => {
             const elapsed = currentTime - ov.startTime;
@@ -1188,6 +1483,13 @@ export function VideoPreview() {
                 }}
               >
                 {ov.text}
+                {isSel && (
+                  <div
+                    onMouseDown={(e) => startTextResize(e, ov.id, ov.fontSize)}
+                    className="absolute -right-1.5 -bottom-1.5 w-3.5 h-3.5 bg-amber-400 border-2 border-zinc-950 rounded-sm cursor-nwse-resize"
+                    title="Arrastra para cambiar el tamaño del texto"
+                  />
+                )}
               </div>
             );
           })}

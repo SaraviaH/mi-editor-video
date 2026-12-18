@@ -614,6 +614,40 @@ export function LeftPanel({ onOpenSettings }: { onOpenSettings: () => void }) {
               </div>
             )}
 
+            {/* Emojis y stickers rápidos en 1 clic */}
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-2.5 space-y-2">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                Emojis & Stickers rápidos (arrastrables)
+              </p>
+              <div className="grid grid-cols-6 gap-1">
+                {["🔥", "💀", "⚡", "👑", "😱", "💥", "🎯", "🏆", "😂", "👀", "💯", "⚔️"].map(
+                  (emoji) => (
+                    <button
+                      key={emoji}
+                      onClick={() =>
+                        addTextOverlay(undefined, {
+                          text: emoji,
+                          fontSize: 84,
+                          fontFamily: "sans",
+                          color: "#FFFFFF",
+                          strokeWidth: 0,
+                          bgOpacity: 0,
+                          x: 78,
+                          y: 24,
+                          position: "top",
+                          animation: "pop",
+                        })
+                      }
+                      className="h-8 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 hover:border-amber-400/50 text-base flex items-center justify-center transition cursor-pointer"
+                      title={`Añadir ${emoji} al video`}
+                    >
+                      {emoji}
+                    </button>
+                  )
+                )}
+              </div>
+            </div>
+
             <p className="text-[11px] text-zinc-400 leading-relaxed pt-1">
               O añade un estilo manual en el cabezal y{" "}
               <strong className="text-zinc-200">arrástralo sobre el video</strong>:
