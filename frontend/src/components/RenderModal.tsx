@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ExternalLink,
   Film,
+  Image as ImageIcon,
   Loader2,
   Music,
   Sparkles,
@@ -34,11 +35,12 @@ export function RenderModal({
     exportProjectPayload,
     projectName,
     aspectRatio,
+    autoDucking,
   } = useEditorStore();
   const [job, setJob] = useState<CloudJobStatus | null>(null);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [exportFormat, setExportFormat] = useState<"mp4" | "mp3">("mp4");
+  const [exportFormat, setExportFormat] = useState<"mp4" | "mp3" | "gif">("mp4");
   const [exportQuality, setExportQuality] = useState<ExportQuality>("1080p");
   const [exportBitrate, setExportBitrate] = useState<ExportBitrateProfile>("high");
   const [fps, setFps] = useState<30 | 60>(30);
@@ -91,7 +93,9 @@ export function RenderModal({
         message:
           exportFormat === "mp3"
             ? "Preparando mezcla de audio MP3 (320k) en Modal..."
-            : `Despertando servidor cloud (${exportQuality.toUpperCase()} · ${exportBitrate} · ${fps}fps) en Modal...`,
+            : exportFormat === "gif"
+              ? "Generando GIF animado optimizado en Modal..."
+              : `Despertando servidor cloud (${exportQuality.toUpperCase()} · ${exportBitrate} · ${fps}fps) en Modal...`,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo iniciar el render.");
@@ -124,7 +128,7 @@ export function RenderModal({
             <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
               Formato de salida
             </span>
-            <div className="grid grid-cols-2 gap-1.5">
+            <div className="grid grid-cols-3 gap-1.5">
               <button
                 onClick={() => setExportFormat("mp4")}
                 disabled={Boolean(job && job.status !== "error")}
@@ -145,7 +149,18 @@ export function RenderModal({
                     : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
                 }`}
               >
-                <Music className="w-3.5 h-3.5" /> Solo Audio MP3
+                <Music className="w-3.5 h-3.5" /> Audio MP3
+              </button>
+              <button
+                onClick={() => setExportFormat("gif")}
+                disabled={Boolean(job && job.status !== "error")}
+                className={`flex items-center justify-center gap-1.5 text-xs py-2 rounded-lg border transition cursor-pointer ${
+                  exportFormat === "gif"
+                    ? "bg-fuchsia-500/20 border-fuchsia-400 text-fuchsia-200 font-semibold"
+                    : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <ImageIcon className="w-3.5 h-3.5" /> GIF Animado
               </button>
             </div>
           </div>
@@ -252,13 +267,20 @@ export function RenderModal({
             <span className="text-zinc-500">Salida:</span>{" "}
             {exportFormat === "mp3"
               ? "Audio MP3 320 kbps (Estudio)"
-              : `${aspectRatio} · ${exportQuality.toUpperCase()} · ${
-                  exportBitrate === "master"
-                    ? "Master CRF 15"
-                    : exportBitrate === "high"
-                      ? "Alta CRF 18"
-                      : "Estándar"
-                } · ${fps} fps`}
+              : exportFormat === "gif"
+                ? `GIF Animado 12fps (${aspectRatio}, paleta optimizada)`
+                : `${aspectRatio} · ${exportQuality.toUpperCase()} · ${
+                    exportBitrate === "master"
+                      ? "Master CRF 15"
+                      : exportBitrate === "high"
+                        ? "Alta CRF 18"
+                        : "Estándar"
+                  } · ${fps} fps`}
+            {autoDucking && exportFormat !== "gif" && (
+              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px]">
+                Auto-Ducking ON
+              </span>
+            )}
           </p>
           <p>
             <span className="text-zinc-500">Contenido:</span> {clips.length} V1 ·{" "}
@@ -345,7 +367,11 @@ export function RenderModal({
               className="inline-flex items-center gap-1.5 text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 text-zinc-950 px-4 py-2 rounded-lg cursor-pointer disabled:opacity-40"
             >
               {starting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              {exportFormat === "mp3" ? "Exportar MP3 en Nube" : "Iniciar Render en Nube"}
+              {exportFormat === "mp3"
+                ? "Exportar MP3 en Nube"
+                : exportFormat === "gif"
+                  ? "Exportar GIF en Nube"
+                  : "Iniciar Render en Nube"}
             </button>
           )}
         </div>

@@ -1,6 +1,7 @@
 import {
   FolderKanban,
   Layers,
+  Mic,
   Palette,
   Sparkles,
   Type,
@@ -16,6 +17,7 @@ const RAIL_ITEMS: Array<{
 }> = [
   { id: "media", label: "Medios", icon: FolderKanban, accent: "text-cyan-400" },
   { id: "text", label: "Texto", icon: Type, accent: "text-amber-400" },
+  { id: "audio", label: "Audio IA", icon: Mic, accent: "text-rose-400" },
   { id: "filters", label: "Filtros", icon: Palette, accent: "text-fuchsia-400" },
   { id: "transitions", label: "Transic.", icon: Sparkles, accent: "text-indigo-400" },
   { id: "layers", label: "Capas", icon: Layers, accent: "text-emerald-400" },

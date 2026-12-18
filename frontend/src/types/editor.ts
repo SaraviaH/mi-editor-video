@@ -2,15 +2,24 @@ export type AspectRatio = "16:9" | "9:16" | "1:1";
 export type MediaKind = "video" | "audio" | "image";
 export type AudioTrackId = "A1" | "A2";
 export type ToolMode = "select" | "razor";
-export type FitMode = "contain" | "cover";
-export type SidebarTab = "media" | "text" | "filters" | "transitions" | "layers";
+export type FitMode = "contain" | "cover" | "blur-fill";
+export type SidebarTab =
+  | "media"
+  | "text"
+  | "audio"
+  | "filters"
+  | "transitions"
+  | "layers";
 export type TransitionType =
   | "none"
   | "fade"
   | "dissolve"
   | "slide-left"
   | "slide-right"
-  | "zoom";
+  | "zoom"
+  | "wipe-left"
+  | "flash-white"
+  | "circle";
 export type FilterPresetId =
   | "normal"
   | "cinema"
@@ -74,10 +83,11 @@ export interface TimelineClip {
   flipH: boolean;
   flipV: boolean;
   voiceEnhance: boolean;
-  // Mejora de Calidad Extra (HD+ / Denoise / CAS)
+  // Mejora de Calidad Extra (HD+ / Denoise / CAS / Estabilizar)
   qualityPreset: QualityPresetId;
   sharpness: number; // 0.0 .. 1.0
   denoise: number; // 0.0 .. 1.0
+  stabilize: boolean;
   // Color & Efectos
   filterPreset: FilterPresetId;
   brightness: number; // -0.5 .. 0.5
@@ -159,6 +169,8 @@ export interface TextOverlay {
   fontSize: number;
   fontFamily: "sans" | "serif" | "mono";
   color: string;
+  strokeWidth: number; // 0 .. 8 px
+  strokeColor: string;
   bgOpacity: number; // 0 .. 1
   x: number; // 0 .. 100 (%)
   y: number; // 0 .. 100 (%)
@@ -184,9 +196,10 @@ export interface TimelineProjectPayload {
   projectName: string;
   aspectRatio: AspectRatio;
   fps: number;
-  exportFormat?: "mp4" | "mp3";
+  exportFormat?: "mp4" | "mp3" | "gif";
   exportQuality?: ExportQuality;
   exportBitrate?: ExportBitrateProfile;
+  autoDucking?: boolean;
   clips: Array<{
     id: string;
     sourceId: string;
@@ -199,6 +212,7 @@ export interface TimelineProjectPayload {
     qualityPreset: QualityPresetId;
     sharpness: number;
     denoise: number;
+    stabilize: boolean;
     speed: number;
     reverse: boolean;
     cropTop: number;
@@ -275,6 +289,8 @@ export interface TimelineProjectPayload {
     fontSize: number;
     fontFamily: "sans" | "serif" | "mono";
     color: string;
+    strokeWidth: number;
+    strokeColor: string;
     bgOpacity: number;
     xExpr: string;
     yExpr: string;
@@ -291,7 +307,13 @@ export interface CloudJobStatus {
   driveUrl?: string;
   driveFileId?: string;
   outputName?: string;
-  subtitles?: Array<{ text: string; startTime: number; endTime: number }>;
+  subtitles?: Array<{
+    text: string;
+    startTime: number;
+    endTime: number;
+    sourceStart?: number;
+    sourceEnd?: number;
+  }>;
   meta?: Record<string, unknown>;
 }
 

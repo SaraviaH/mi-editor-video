@@ -1,13 +1,14 @@
-"""Motor FFmpeg Pro con aceleración GPU NVIDIA (h264_nvenc) y respaldo CPU.
+"""Motor FFmpeg Pro v3.0 con aceleración GPU NVIDIA (h264_nvenc) y respaldo CPU.
 
 Soporta:
-- Pista V1 con recorte (crop), transformación, keyframes (zoom/pan animado), color pro,
-  efectos, reversa, transiciones y mejora de voz (afftdn + acompressor + loudnorm)
+- Pista V1 con recorte, transformación, Blur Fill 9:16, estabilización (deshake),
+  keyframes (zoom animado), mejora de calidad HD+ (CAS + hqdn3d + Lanczos 2K/4K),
+  color pro, reversa y mejora de voz (afftdn + acompressor + loudnorm)
+- Transiciones reales entre clips con xfade + acrossfade
 - Pista V2 (B-Roll / Picture-in-Picture) con posición X/Y, tamaño, opacidad y Chroma Key
-- Pistas independientes de audio (A1/A2) con volumen, fades, mejora de voz y mezcla amix
-- Pista de imágenes/logos (I1) y capas de texto avanzadas (T1)
-- Detección automática de silencios (silencedetect) para Auto-Jumpcut
-- Exportación configurable: 720p/1080p, 30/60fps o Solo Audio MP3 (320k)
+- Pistas independientes de audio (A1/A2) con Auto-Ducking (sidechaincompress)
+- Pista de imágenes/logos (I1) y capas de texto/subtítulos con contorno (borderw)
+- Exportación configurable: MP4 (720p/1080p/2K/4K · Rápida/Alta/Master), MP3 320k o GIF animado
 """
 
 from __future__ import annotations
@@ -56,6 +57,17 @@ QUALITY_FONT_SCALE: dict[str, float] = {
 }
 
 LANCZOS_FLAGS = "flags=lanczos+accurate_rnd+full_chroma_int"
+
+XFADE_MAP: dict[str, str] = {
+    "fade": "fadeblack",
+    "dissolve": "fade",
+    "slide-left": "slideleft",
+    "slide-right": "slideright",
+    "zoom": "zoomin",
+    "wipe-left": "wipeleft",
+    "flash-white": "fadewhite",
+    "circle": "circleopen",
+}
 
 FONT_MAP: dict[str, str] = {
     "sans": "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -274,22 +286,33 @@ def create_proxy(input_path: str, output_path: str) -> dict[str, Any]:
     return {**meta, "encoder": "h264_nvenc" if use_gpu else "libx264"}
 
 
-def _build_video_filters(
-    clip: dict[str, Any], width: int, height: int, fps: int, clip_dur: float
-) -> str:
-    filters: list[str] = []
+def _build_video_clip_graph(
+    clip_idx: int,
+    input_idx: int,
+    clip: dict[str, Any],
+    width: int,
+    height: int,
+    fps: int,
+    clip_dur: float,
+    apply_fade_in: bool,
+) -> list[str]:
+    pre_filters: list[str] = []
 
     start = max(0.0, float(clip.get("sourceStart", 0.0)))
     end = max(start + 0.1, float(clip.get("sourceEnd", start + 1.0)))
     speed = max(0.25, min(4.0, float(clip.get("speed", 1.0))))
     reverse = bool(clip.get("reverse", False))
 
-    filters.append(f"trim=start={start:.4f}:end={end:.4f}")
-    filters.append("setpts=PTS-STARTPTS")
+    pre_filters.append(f"trim=start={start:.4f}:end={end:.4f}")
+    pre_filters.append("setpts=PTS-STARTPTS")
     if reverse:
-        filters.append("reverse")
+        pre_filters.append("reverse")
     if abs(speed - 1.0) > 0.005:
-        filters.append(f"setpts=PTS/{speed:.4f}")
+        pre_filters.append(f"setpts=PTS/{speed:.4f}")
+
+    # Estabilización de video (deshake integrado)
+    if bool(clip.get("stabilize", False)):
+        pre_filters.append("deshake=rx=24:ry=24:edge=mirror")
 
     # 1. Recorte (Crop %)
     crop_top = max(0.0, min(45.0, float(clip.get("cropTop", 0.0)))) / 100.0
@@ -299,47 +322,39 @@ def _build_video_filters(
     if crop_top > 0 or crop_bottom > 0 or crop_left > 0 or crop_right > 0:
         cw = max(0.1, 1.0 - crop_left - crop_right)
         ch = max(0.1, 1.0 - crop_top - crop_bottom)
-        filters.append(f"crop=iw*{cw:.4f}:ih*{ch:.4f}:iw*{crop_left:.4f}:ih*{crop_top:.4f}")
+        pre_filters.append(
+            f"crop=iw*{cw:.4f}:ih*{ch:.4f}:iw*{crop_left:.4f}:ih*{crop_top:.4f}"
+        )
 
     # 2. Voltear y Rotar
     if bool(clip.get("flipH", False)):
-        filters.append("hflip")
+        pre_filters.append("hflip")
     if bool(clip.get("flipV", False)):
-        filters.append("vflip")
+        pre_filters.append("vflip")
     rotation = int(clip.get("rotation", 0)) % 360
     if rotation == 90:
-        filters.append("transpose=1")
+        pre_filters.append("transpose=1")
     elif rotation == 180:
-        filters.append("hflip,vflip")
+        pre_filters.append("hflip,vflip")
     elif rotation == 270:
-        filters.append("transpose=2")
+        pre_filters.append("transpose=2")
 
-    # 3. Encuadre + Zoom/Pan (o Keyframe animado Ken Burns)
+    # 3. Encuadre + Zoom/Pan (incluye Fondo Desenfocado Blur Fill para 9:16/1:1)
     fit_mode = str(clip.get("fitMode", "contain"))
     scale_factor = max(0.5, min(3.0, float(clip.get("scale", 1.0))))
     zoom_end = max(0.5, min(3.0, float(clip.get("zoomEnd", scale_factor))))
     pos_x = max(-50.0, min(50.0, float(clip.get("posX", 0.0)))) / 100.0
     pos_y = max(-50.0, min(50.0, float(clip.get("posY", 0.0)))) / 100.0
 
-    if fit_mode == "cover":
-        filters.append(
-            f"scale={width}:{height}:force_original_aspect_ratio=increase:{LANCZOS_FLAGS},"
-            f"crop={width}:{height}"
-        )
-    else:
-        filters.append(
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease:{LANCZOS_FLAGS},"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
-        )
+    post_filters: list[str] = []
 
     has_keyframe_zoom = abs(zoom_end - scale_factor) > 0.02
     if has_keyframe_zoom:
-        # Animación Ken Burns fluida con zoompan aproximado por tiempo
         z0 = max(1.0, scale_factor)
         z1 = max(1.0, zoom_end)
         frames = max(2, int(round(clip_dur * fps)))
         dz = (z1 - z0) / frames
-        filters.append(
+        post_filters.append(
             f"scale={width*2}:{height*2}:{LANCZOS_FLAGS},"
             f"zoompan=z='{z0:.4f}+on*{dz:.6f}':"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps={fps}"
@@ -352,13 +367,17 @@ def _build_video_filters(
             oy = int(round((zh - height) / 2 - pos_y * height))
             ox = max(0, min(zw - width, ox))
             oy = max(0, min(zh - height, oy))
-            filters.append(f"scale={zw}:{zh}:{LANCZOS_FLAGS},crop={width}:{height}:{ox}:{oy}")
+            post_filters.append(
+                f"scale={zw}:{zh}:{LANCZOS_FLAGS},crop={width}:{height}:{ox}:{oy}"
+            )
         else:
             px = max(0, min(width - zw, int(round((width - zw) / 2 + pos_x * width))))
             py = max(0, min(height - zh, int(round((height - zh) / 2 + pos_y * height))))
-            filters.append(f"scale={zw}:{zh}:{LANCZOS_FLAGS},pad={width}:{height}:{px}:{py}:black")
+            post_filters.append(
+                f"scale={zw}:{zh}:{LANCZOS_FLAGS},pad={width}:{height}:{px}:{py}:black"
+            )
 
-    # 3.5 Mejora de Calidad Extra (Reducción de ruido hqdn3d + Nitidez adaptativa CAS + micro-contraste)
+    # 3.5 Mejora de Calidad Extra (Reducción de ruido hqdn3d + Nitidez adaptativa CAS)
     quality_preset = str(clip.get("qualityPreset", "none")).lower()
     sharpness = max(0.0, min(1.0, float(clip.get("sharpness", 0.0))))
     denoise = max(0.0, min(1.0, float(clip.get("denoise", 0.0))))
@@ -368,19 +387,18 @@ def _build_video_filters(
         cs = round(denoise * 4.5, 2)
         lt = round(denoise * 7.5, 2)
         ct = round(denoise * 5.5, 2)
-        filters.append(f"hqdn3d={ls}:{cs}:{lt}:{ct}")
+        post_filters.append(f"hqdn3d={ls}:{cs}:{lt}:{ct}")
 
     if quality_preset == "denoise_lowlight":
-        filters.append("eq=gamma=1.08:contrast=1.04:saturation=1.03")
+        post_filters.append("eq=gamma=1.08:contrast=1.04:saturation=1.03")
     elif quality_preset == "ultra_detail":
-        filters.append("eq=contrast=1.05:saturation=1.06")
+        post_filters.append("eq=contrast=1.05:saturation=1.06")
     elif quality_preset == "anime_crisp":
-        filters.append("eq=contrast=1.07:saturation=1.14")
+        post_filters.append("eq=contrast=1.07:saturation=1.14")
 
     if sharpness > 0.02:
-        # CAS (Contrast Adaptive Sharpening): realza bordes sin halos artificiales
         cas_strength = round(min(1.0, sharpness * 0.92), 3)
-        filters.append(f"cas=strength={cas_strength}")
+        post_filters.append(f"cas=strength={cas_strength}")
 
     # 4. Color Pro, Hue, Sepia, Blur, Viñeta
     brightness = max(-0.5, min(0.5, float(clip.get("brightness", 0.0))))
@@ -393,39 +411,63 @@ def _build_video_filters(
     opacity = max(0.0, min(1.0, float(clip.get("opacity", 1.0))))
 
     if abs(brightness) > 0.005 or abs(contrast - 1.0) > 0.005 or abs(saturation - 1.0) > 0.005:
-        filters.append(
+        post_filters.append(
             f"eq=brightness={brightness:.3f}:contrast={contrast:.3f}:saturation={saturation:.3f}"
         )
     if abs(hue) > 0.5:
-        filters.append(f"hue=h={hue:.1f}")
+        post_filters.append(f"hue=h={hue:.1f}")
     if sepia > 0.05:
         s = sepia
-        filters.append(
+        post_filters.append(
             f"colorchannelmixer="
             f"{1 - 0.607*s:.3f}:{0.769*s:.3f}:{0.189*s:.3f}:0:"
             f"{0.349*s:.3f}:{1 - 0.314*s:.3f}:{0.168*s:.3f}:0:"
             f"{0.272*s:.3f}:{0.534*s:.3f}:{1 - 0.869*s:.3f}:0"
         )
     if blur > 0.2:
-        filters.append(f"boxblur={blur:.1f}:1")
+        post_filters.append(f"boxblur={blur:.1f}:1")
     if vignette:
-        filters.append("vignette=PI/4")
+        post_filters.append("vignette=PI/4")
     if opacity < 0.99:
-        filters.append(f"eq=brightness={(opacity - 1.0) * 0.5:.3f}:contrast={opacity:.3f}")
+        post_filters.append(
+            f"eq=brightness={(opacity - 1.0) * 0.5:.3f}:contrast={opacity:.3f}"
+        )
 
-    # 5. Transiciones
+    # 5. Transiciones de entrada (solo en primer clip; entre clips se usa xfade real)
     trans_in = str(clip.get("transitionIn", "none"))
     trans_dur = max(0.1, min(clip_dur / 2.0, float(clip.get("transitionDuration", 0.5))))
-    if trans_in in ("fade", "dissolve", "zoom", "slide-left", "slide-right"):
-        filters.append(f"fade=t=in:st=0:d={trans_dur:.3f}")
+    if apply_fade_in and trans_in != "none":
+        post_filters.append(f"fade=t=in:st=0:d={trans_dur:.3f}")
 
     trans_out = str(clip.get("transitionOut", "none"))
     if trans_out == "fade":
         st_out = max(0.0, clip_dur - trans_dur)
-        filters.append(f"fade=t=out:st={st_out:.3f}:d={trans_dur:.3f}")
+        post_filters.append(f"fade=t=out:st={st_out:.3f}:d={trans_dur:.3f}")
 
-    filters.append(f"setsar=1,fps={fps},format=yuv420p")
-    return ",".join(filters)
+    post_filters.append(f"setsar=1,fps={fps},settb=AVTB,format=yuv420p")
+    post_str = ",".join(post_filters)
+    pre_str = ",".join(pre_filters)
+
+    if fit_mode == "blur-fill":
+        return [
+            f"[{input_idx}:v]{pre_str},split=2[vbg_in_{clip_idx}][vfg_in_{clip_idx}]",
+            f"[vbg_in_{clip_idx}]scale={width}:{height}:force_original_aspect_ratio=increase:{LANCZOS_FLAGS},"
+            f"crop={width}:{height},gblur=sigma=24,eq=brightness=-0.12[vbg_{clip_idx}]",
+            f"[vfg_in_{clip_idx}]scale={width}:{height}:force_original_aspect_ratio=decrease:{LANCZOS_FLAGS}[vfg_{clip_idx}]",
+            f"[vbg_{clip_idx}][vfg_{clip_idx}]overlay=(W-w)/2:(H-h)/2,{post_str}[v{clip_idx}]",
+        ]
+
+    if fit_mode == "cover":
+        fit_str = (
+            f"scale={width}:{height}:force_original_aspect_ratio=increase:{LANCZOS_FLAGS},"
+            f"crop={width}:{height}"
+        )
+    else:
+        fit_str = (
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease:{LANCZOS_FLAGS},"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
+        )
+    return [f"[{input_idx}:v]{pre_str},{fit_str},{post_str}[v{clip_idx}]"]
 
 
 def render_timeline(
@@ -441,9 +483,10 @@ def render_timeline(
     image_overlays = timeline.get("imageOverlays", [])
     overlays = timeline.get("overlays", [])
 
-    export_format = str(timeline.get("exportFormat", "mp4")).lower()  # "mp4" | "mp3"
+    export_format = str(timeline.get("exportFormat", "mp4")).lower()  # "mp4" | "mp3" | "gif"
     quality = str(timeline.get("exportQuality", "1080p")).lower()  # "720p" | "1080p" | "2k" | "4k"
     bitrate_profile = str(timeline.get("exportBitrate", "high")).lower()  # "standard" | "high" | "master"
+    auto_ducking = bool(timeline.get("autoDucking", False))
 
     if not clips and export_format != "mp3":
         raise ValueError("El timeline no contiene clips de video para renderizar.")
@@ -471,6 +514,7 @@ def render_timeline(
 
     filter_parts: list[str] = []
     concat_inputs: list[str] = []
+    clip_durs: list[float] = []
     total_duration = 0.0
 
     for i, clip in enumerate(clips):
@@ -486,11 +530,14 @@ def render_timeline(
         volume = 0.0 if muted else max(0.0, min(2.0, float(clip.get("volume", 1.0))))
         voice_enhance = bool(clip.get("voiceEnhance", False))
         clip_dur = (end - start) / speed
+        clip_durs.append(clip_dur)
         total_duration += clip_dur
 
         if export_format != "mp3":
-            v_chain = _build_video_filters(clip, width, height, fps, clip_dur)
-            filter_parts.append(f"[{idx}:v]{v_chain}[v{i}]")
+            v_nodes = _build_video_clip_graph(
+                i, idx, clip, width, height, fps, clip_dur, apply_fade_in=(i == 0)
+            )
+            filter_parts.extend(v_nodes)
 
         if source_meta[sid]["has_audio"] and volume > 0.0:
             rev_a = ",areverse" if reverse else ""
@@ -510,18 +557,58 @@ def render_timeline(
         concat_inputs.append(f"[a{i}]" if export_format == "mp3" else f"[v{i}][a{i}]")
 
     n_clips = len(clips)
+    has_real_xfade = (
+        export_format != "mp3"
+        and n_clips > 1
+        and any(str(c.get("transitionIn", "none")) in XFADE_MAP for c in clips[1:])
+    )
+
+    last_v = "vbase"
+    abase_lbl = "abase"
+
     if n_clips > 0:
         if export_format == "mp3":
             filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_clips}:v=0:a=1[abase]")
-        else:
+        elif not has_real_xfade:
             filter_parts.append(
                 f"{''.join(concat_inputs)}concat=n={n_clips}:v=1:a=1[vbase][abase]"
             )
+        else:
+            # Transiciones reales entre clips (xfade + acrossfade)
+            cur_v = "v0"
+            cur_a = "a0"
+            cur_dur = clip_durs[0]
+            for i in range(1, n_clips):
+                t_in = str(clips[i].get("transitionIn", "none"))
+                next_v = f"vxf_{i}"
+                next_a = f"axf_{i}"
+                if t_in in XFADE_MAP:
+                    req_d = float(clips[i].get("transitionDuration", 0.5))
+                    d = max(0.15, min(req_d, cur_dur * 0.45, clip_durs[i] * 0.45))
+                    offset = max(0.0, cur_dur - d)
+                    xf_name = XFADE_MAP[t_in]
+                    filter_parts.append(
+                        f"[{cur_v}][v{i}]xfade=transition={xf_name}:duration={d:.3f}:offset={offset:.3f}[{next_v}]"
+                    )
+                    filter_parts.append(
+                        f"[{cur_a}][a{i}]acrossfade=d={d:.3f}[{next_a}]"
+                    )
+                    cur_dur = cur_dur + clip_durs[i] - d
+                else:
+                    filter_parts.append(
+                        f"[{cur_v}][{cur_a}][v{i}][a{i}]concat=n=2:v=1:a=1[{next_v}][{next_a}]"
+                    )
+                    cur_dur = cur_dur + clip_durs[i]
+                cur_v = next_v
+                cur_a = next_a
+            total_duration = cur_dur
+            last_v = cur_v
+            abase_lbl = cur_a
     else:
-        # Solo audio sin clips de video
         max_a = max(
             (
-                float(a.get("timelineStart", 0)) + max(0.1, float(a.get("sourceEnd", 1)) - float(a.get("sourceStart", 0)))
+                float(a.get("timelineStart", 0))
+                + max(0.1, float(a.get("sourceEnd", 1)) - float(a.get("sourceStart", 0)))
                 for a in audio_clips
             ),
             default=1.0,
@@ -531,8 +618,9 @@ def render_timeline(
             f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={total_duration:.4f}[abase]"
         )
 
-    # Mezclar pistas independientes de audio (A1/A2) + audio opcional de V2
-    mix_labels = ["[abase]"]
+    # Mezclar pistas independientes de audio (A1 música / A2 voz-SFX) + Auto-Ducking opcional
+    music_labels: list[str] = []
+    voice_labels: list[str] = [f"[{abase_lbl}]"]
     for k, aclip in enumerate(audio_clips):
         sid = aclip["sourceId"]
         if not source_meta[sid]["has_audio"] or bool(aclip.get("muted", False)):
@@ -567,7 +655,10 @@ def render_timeline(
             f"adelay={delay_ms}|{delay_ms},"
             f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{lbl}]"
         )
-        mix_labels.append(f"[{lbl}]")
+        if str(aclip.get("track", "A1")) == "A1":
+            music_labels.append(f"[{lbl}]")
+        else:
+            voice_labels.append(f"[{lbl}]")
 
     # Audio de clips V2 (si no están silenciados)
     for p_i, ov_v in enumerate(overlay_videos):
@@ -590,14 +681,38 @@ def render_timeline(
             f"asetpts=PTS-STARTPTS,volume={vol:.3f},adelay={delay_ms}|{delay_ms},"
             f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{lbl}]"
         )
-        mix_labels.append(f"[{lbl}]")
+        voice_labels.append(f"[{lbl}]")
 
-    if len(mix_labels) > 1:
+    if auto_ducking and len(music_labels) > 0 and len(voice_labels) > 0:
+        if len(music_labels) > 1:
+            filter_parts.append(
+                f"{''.join(music_labels)}amix=inputs={len(music_labels)}:duration=longest:dropout_transition=0:normalize=0[amusic]"
+            )
+        else:
+            filter_parts.append(f"{music_labels[0]}acopy[amusic]")
+
+        if len(voice_labels) > 1:
+            filter_parts.append(
+                f"{''.join(voice_labels)}amix=inputs={len(voice_labels)}:duration=first:dropout_transition=0:normalize=0[avoice_raw]"
+            )
+        else:
+            filter_parts.append(f"{voice_labels[0]}acopy[avoice_raw]")
+
+        filter_parts.append("[avoice_raw]asplit=2[avoice_main][avoice_sc]")
         filter_parts.append(
-            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:dropout_transition=0:normalize=0[aout]"
+            "[amusic][avoice_sc]sidechaincompress=threshold=0.03:ratio=6:attack=30:release=400:makeup=1[amusic_duck]"
+        )
+        filter_parts.append(
+            "[avoice_main][amusic_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
         )
     else:
-        filter_parts.append("[abase]acopy[aout]")
+        all_mix = [*voice_labels, *music_labels]
+        if len(all_mix) > 1:
+            filter_parts.append(
+                f"{''.join(all_mix)}amix=inputs={len(all_mix)}:duration=first:dropout_transition=0:normalize=0[aout]"
+            )
+        else:
+            filter_parts.append(f"{all_mix[0]}acopy[aout]")
 
     # Si solo quiere Audio MP3 -> exportar rápido
     if export_format == "mp3":
@@ -628,7 +743,6 @@ def render_timeline(
         return {"duration": round(total_duration, 2), "resolution": "Audio MP3 320k", "encoder": "libmp3lame"}
 
     # Composición de Video V2 (B-Roll / Picture-in-Picture + Chroma Key)
-    last_v = "vbase"
     for p_i, ov_v in enumerate(overlay_videos):
         sid = ov_v["sourceId"]
         idx = source_idx[sid]
@@ -710,14 +824,46 @@ def render_timeline(
             if bg_opacity > 0.02
             else "box=0:"
         )
+        stroke_w = int(round(max(0.0, min(12.0, float(ov.get("strokeWidth", 0.0)))) * font_scale))
+        stroke_color = str(ov.get("strokeColor", "#000000"))
+        border_part = f"borderw={stroke_w}:bordercolor={stroke_color}:" if stroke_w > 0 else ""
         next_v = f"vtxt{j}"
         filter_parts.append(
             f"[{last_v}]drawtext=fontfile={font_path}:text='{escaped}':"
             f"fontcolor={color}:fontsize={font_size}:shadowcolor=black@0.7:shadowx=2:shadowy=2:"
-            f"{box_part}x={x_expr}:y={y_expr}:"
+            f"{border_part}{box_part}x={x_expr}:y={y_expr}:"
             f"enable='between(t,{t_start:.3f},{t_end:.3f})'[{next_v}]"
         )
         last_v = next_v
+
+    # Exportar como GIF animado optimizado con paleta propia
+    if export_format == "gif":
+        gif_w = 540 if aspect != "9:16" else 360
+        filter_parts.append(
+            f"[{last_v}]fps=12,scale={gif_w}:-1:flags=lanczos,split[gs0][gs1];"
+            f"[gs0]palettegen=stats_mode=diff[gp];"
+            f"[gs1][gp]paletteuse=dither=bayer[vgif]"
+        )
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            *input_args,
+            "-filter_complex",
+            ";".join(filter_parts),
+            "-map",
+            "[vgif]",
+            "-loop",
+            "0",
+            output_path,
+        ]
+        if progress_callback:
+            progress_callback(30, "Generando GIF animado con paleta optimizada...")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        _, stderr = proc.communicate()
+        if proc.returncode != 0:
+            raise RuntimeError(f"FFmpeg GIF falló: {stderr[-600:]}")
+        return {"duration": round(total_duration, 2), "resolution": f"GIF {gif_w}px 12fps", "encoder": "gif"}
 
     filter_complex = ";".join(filter_parts)
     use_gpu = _supports_nvenc()

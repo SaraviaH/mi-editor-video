@@ -144,6 +144,7 @@ interface EditorState {
   activeTool: ToolMode;
   showSafeArea: boolean;
   masterVolume: number;
+  autoDucking: boolean;
   activeSidebarTab: SidebarTab;
   leftPanelOpen: boolean;
   rightPanelOpen: boolean;
@@ -162,6 +163,7 @@ interface EditorState {
   setActiveTool: (tool: ToolMode) => void;
   setShowSafeArea: (show: boolean) => void;
   setMasterVolume: (vol: number) => void;
+  setAutoDucking: (enabled: boolean) => void;
   setActiveSidebarTab: (tab: SidebarTab) => void;
   setAutoUploadToDrive: (enabled: boolean) => void;
   setSaveStatus: (
@@ -240,6 +242,7 @@ interface EditorState {
 
   addTextOverlay: (atTime?: number, preset?: Partial<TextOverlay>) => void;
   updateOverlay: (id: string, patch: Partial<TextOverlay>, recordHistory?: boolean) => void;
+  applyStyleToAllOverlays: (style: Partial<TextOverlay>) => void;
   deleteOverlay: (id: string) => void;
   importProjectMetadata: (payload: Partial<TimelineProjectPayload>) => void;
 
@@ -249,7 +252,7 @@ interface EditorState {
   undo: () => void;
   redo: () => void;
   exportProjectPayload: (opts?: {
-    exportFormat?: "mp4" | "mp3";
+    exportFormat?: "mp4" | "mp3" | "gif";
     exportQuality?: ExportQuality;
     exportBitrate?: ExportBitrateProfile;
     fps?: number;
@@ -302,6 +305,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   activeTool: "select",
   showSafeArea: false,
   masterVolume: 1,
+  autoDucking: false,
   activeSidebarTab: "media",
   leftPanelOpen: true,
   rightPanelOpen: true,
@@ -321,6 +325,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   setShowSafeArea: (showSafeArea) => set({ showSafeArea }),
   setMasterVolume: (masterVolume) =>
     set({ masterVolume: Math.max(0, Math.min(1, masterVolume)) }),
+  setAutoDucking: (autoDucking) => set({ autoDucking }),
 
   setActiveSidebarTab: (tab) =>
     set((state) => ({
@@ -394,6 +399,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
             qualityPreset: c.qualityPreset ?? "none",
             sharpness: c.sharpness ?? 0,
             denoise: c.denoise ?? 0,
+            stabilize: Boolean(c.stabilize),
             previewUrl: url,
             thumbnailUrl: thumbById.get(c.sourceId) || c.thumbnailUrl,
           };
@@ -440,7 +446,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         overlayVideos: restoredOverlayVideos,
         audioClips: restoredAudio,
         imageOverlays: restoredImages,
-        overlays: snapshot.overlays || [],
+        overlays: (snapshot.overlays || []).map((o) => ({
+          ...o,
+          strokeWidth: o.strokeWidth ?? 0,
+          strokeColor: o.strokeColor ?? "#000000",
+        })),
         markers: snapshot.markers || [],
         tracks: { ...get().tracks, ...(snapshot.tracks || {}) },
         hydrated: true,
@@ -578,6 +588,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           qualityPreset: c.qualityPreset ?? "none",
           sharpness: c.sharpness ?? 0,
           denoise: c.denoise ?? 0,
+          stabilize: Boolean(c.stabilize),
           speed: c.speed ?? 1,
           reverse: Boolean(c.reverse),
           cropTop: c.cropTop ?? 0,
@@ -682,6 +693,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         fontSize: o.fontSize ?? 54,
         fontFamily: o.fontFamily ?? "sans",
         color: o.color ?? "#FFFFFF",
+        strokeWidth: o.strokeWidth ?? 0,
+        strokeColor: o.strokeColor ?? "#000000",
         bgOpacity: o.bgOpacity ?? 0.55,
         x: 50,
         y: 84,
@@ -845,6 +858,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         qualityPreset: "none",
         sharpness: 0,
         denoise: 0,
+        stabilize: false,
         speed: 1,
         reverse: false,
         cropTop: 0,
@@ -1233,7 +1247,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         fontSize: 48,
         fontFamily: "sans",
         color: "#FDE047",
-        bgOpacity: 0.72,
+        strokeWidth: 3,
+        strokeColor: "#000000",
+        bgOpacity: 0.35,
         x: 50,
         y: 84,
         position: "bottom",
@@ -1474,6 +1490,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         fontSize: preset?.fontSize ?? 54,
         fontFamily: preset?.fontFamily ?? "sans",
         color: preset?.color ?? "#FFFFFF",
+        strokeWidth: preset?.strokeWidth ?? 0,
+        strokeColor: preset?.strokeColor ?? "#000000",
         bgOpacity: preset?.bgOpacity ?? 0.55,
         x: preset?.x ?? 50,
         y: preset?.y ?? defaultY,
@@ -1507,6 +1525,26 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       }),
     })),
 
+  applyStyleToAllOverlays: (style) =>
+    set((state) => {
+      if (!state.overlays.length) return state;
+      return {
+        ...pushHistory(state),
+        overlays: state.overlays.map((o) => ({
+          ...o,
+          ...(style.fontSize !== undefined ? { fontSize: style.fontSize } : {}),
+          ...(style.fontFamily !== undefined ? { fontFamily: style.fontFamily } : {}),
+          ...(style.color !== undefined ? { color: style.color } : {}),
+          ...(style.strokeWidth !== undefined ? { strokeWidth: style.strokeWidth } : {}),
+          ...(style.strokeColor !== undefined ? { strokeColor: style.strokeColor } : {}),
+          ...(style.bgOpacity !== undefined ? { bgOpacity: style.bgOpacity } : {}),
+          ...(style.y !== undefined ? { y: style.y } : {}),
+          ...(style.position !== undefined ? { position: style.position } : {}),
+          ...(style.animation !== undefined ? { animation: style.animation } : {}),
+        })),
+      };
+    }),
+
   deleteOverlay: (id) =>
     set((state) => ({
       ...pushHistory(state),
@@ -1528,6 +1566,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
             fontSize: o.fontSize ?? 54,
             fontFamily: o.fontFamily ?? "sans",
             color: o.color ?? "#FFFFFF",
+            strokeWidth: o.strokeWidth ?? 0,
+            strokeColor: o.strokeColor ?? "#000000",
             bgOpacity: o.bgOpacity ?? 0.55,
             x: 50,
             y: 84,
@@ -1609,15 +1649,17 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       imageOverlays,
       overlays,
       tracks,
+      autoDucking,
     } = get();
     return {
-      version: 5,
+      version: 6,
       projectName,
       aspectRatio,
       fps: opts?.fps ?? fps,
       exportFormat: opts?.exportFormat ?? "mp4",
       exportQuality: opts?.exportQuality ?? "1080p",
       exportBitrate: opts?.exportBitrate ?? "high",
+      autoDucking,
       clips: clips.map((c) => ({
         id: c.id,
         sourceId: c.sourceId,
@@ -1630,6 +1672,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         qualityPreset: c.qualityPreset ?? "none",
         sharpness: Number((c.sharpness ?? 0).toFixed(2)),
         denoise: Number((c.denoise ?? 0).toFixed(2)),
+        stabilize: Boolean(c.stabilize),
         speed: Number(c.speed.toFixed(2)),
         reverse: c.reverse,
         cropTop: c.cropTop,
@@ -1712,6 +1755,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
             fontSize: o.fontSize,
             fontFamily: o.fontFamily,
             color: o.color,
+            strokeWidth: o.strokeWidth ?? 0,
+            strokeColor: o.strokeColor ?? "#000000",
             bgOpacity: o.bgOpacity,
             xExpr: `(w-text_w)*${((o.x ?? 50) / 100).toFixed(3)}`,
             yExpr: `(h-text_h)*${((o.y ?? 84) / 100).toFixed(3)}`,

@@ -212,6 +212,24 @@ export async function requestSilenceAnalysis(
   return res.segments || [];
 }
 
+export async function generateAiVoiceover(
+  settings: ConnectionSettings,
+  params: { text: string; voice: string; rate?: string }
+): Promise<{
+  file: { id: string; name: string; size?: string };
+  proxyId: string;
+  duration: number;
+}> {
+  return apiFetch(settings, "/api/tts", {
+    method: "POST",
+    body: JSON.stringify({
+      text: params.text,
+      voice: params.voice,
+      rate: params.rate ?? "+0%",
+    }),
+  });
+}
+
 export async function requestProxyGeneration(
   settings: ConnectionSettings,
   sourceId: string,

@@ -12,6 +12,7 @@ import {
   Captions,
   Copy,
   Crop,
+  FileText,
   Film,
   FlipHorizontal,
   FlipVertical,
@@ -50,6 +51,7 @@ import {
 } from "../services/api";
 import { AccordionSection } from "./ui/AccordionSection";
 import { ScrubInput } from "./ui/ScrubInput";
+import { TextEditModal } from "./TextEditModal";
 
 const COLOR_SWATCHES = [
   "#FFFFFF",
@@ -94,11 +96,13 @@ export function Inspector() {
     updateImageOverlay,
     deleteImageOverlay,
     updateOverlay,
+    applyStyleToAllOverlays,
     deleteOverlay,
   } = useEditorStore();
 
   const [aiBusy, setAiBusy] = useState<string | null>(null);
   const [aiMessage, setAiMessage] = useState<string | null>(null);
+  const [textEditOpen, setTextEditOpen] = useState(false);
 
   if (!rightPanelOpen) return null;
 
@@ -262,13 +266,24 @@ export function Inspector() {
                 </button>
               </div>
 
-              <button
-                onClick={() => extractAudioFromClip(clip.id)}
-                className="w-full inline-flex items-center justify-center gap-2 text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 py-1.5 rounded-lg transition cursor-pointer"
-              >
-                <AudioLines className="w-3.5 h-3.5" />
-                Extraer Audio a pista
-              </button>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  onClick={() => setTextEditOpen(true)}
+                  className="inline-flex items-center justify-center gap-1.5 text-[11px] font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 py-1.5 px-2 rounded-lg transition cursor-pointer"
+                  title="Editar y cortar el video borrando frases de su transcripción (estilo Descript)"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Editar por Texto</span>
+                </button>
+
+                <button
+                  onClick={() => extractAudioFromClip(clip.id)}
+                  className="inline-flex items-center justify-center gap-1.5 text-[11px] font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 py-1.5 px-2 rounded-lg transition cursor-pointer"
+                >
+                  <AudioLines className="w-3.5 h-3.5" />
+                  <span>Extraer Audio</span>
+                </button>
+              </div>
 
               {aiBusy && (
                 <div className="flex items-center gap-1.5 text-[11px] text-cyan-300 bg-cyan-500/10 border border-cyan-500/30 rounded-md px-2 py-1.5">
@@ -370,6 +385,22 @@ export function Inspector() {
                     className="w-full accent-cyan-400"
                   />
                 </div>
+
+                <button
+                  onClick={() =>
+                    updateClip(clip.id, { stabilize: !clip.stabilize }, true)
+                  }
+                  className={`w-full flex items-center justify-between text-[11px] px-2.5 py-1.5 rounded-lg border transition cursor-pointer ${
+                    clip.stabilize
+                      ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 font-semibold"
+                      : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800"
+                  }`}
+                >
+                  <span>Estabilizar cámara (Deshake)</span>
+                  <span className="text-[10px] font-mono">
+                    {clip.stabilize ? "ON" : "OFF"}
+                  </span>
+                </button>
               </div>
             </AccordionSection>
 
@@ -513,26 +544,37 @@ export function Inspector() {
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+              <div className="grid grid-cols-3 gap-1 text-[10px]">
                 <button
                   onClick={() => updateClip(clip.id, { fitMode: "contain" }, true)}
-                  className={`py-1 rounded-md border cursor-pointer ${
+                  className={`py-1.5 rounded-md border cursor-pointer ${
                     clip.fitMode === "contain"
                       ? "bg-cyan-500/20 border-cyan-500/40 text-cyan-300 font-medium"
                       : "bg-zinc-900 border-zinc-800 text-zinc-400"
                   }`}
                 >
-                  Encajar (Fit)
+                  Encajar
                 </button>
                 <button
                   onClick={() => updateClip(clip.id, { fitMode: "cover" }, true)}
-                  className={`py-1 rounded-md border cursor-pointer ${
+                  className={`py-1.5 rounded-md border cursor-pointer ${
                     clip.fitMode === "cover"
                       ? "bg-cyan-500/20 border-cyan-500/40 text-cyan-300 font-medium"
                       : "bg-zinc-900 border-zinc-800 text-zinc-400"
                   }`}
                 >
-                  Llenar (Cover)
+                  Llenar
+                </button>
+                <button
+                  onClick={() => updateClip(clip.id, { fitMode: "blur-fill" }, true)}
+                  className={`py-1.5 rounded-md border cursor-pointer ${
+                    clip.fitMode === "blur-fill"
+                      ? "bg-emerald-500/20 border-emerald-400 text-emerald-200 font-semibold"
+                      : "bg-zinc-900 border-zinc-800 text-zinc-400"
+                  }`}
+                  title="Rellena los bordes con el video desenfocado (ideal para Reels/Shorts 9:16)"
+                >
+                  Fondo Blur
                 </button>
               </div>
 
@@ -1424,7 +1466,48 @@ export function Inspector() {
                   unit="%"
                   onChange={(v) => updateOverlay(overlay.id, { bgOpacity: v / 100 })}
                 />
+                <ScrubInput
+                  label="Borde"
+                  value={overlay.strokeWidth ?? 0}
+                  min={0}
+                  max={10}
+                  step={1}
+                  unit="px"
+                  onChange={(v) => updateOverlay(overlay.id, { strokeWidth: v })}
+                />
+                <div className="flex items-center justify-between bg-zinc-900 border border-zinc-800 rounded-md px-2 py-1 text-[11px]">
+                  <span className="text-zinc-400">Color B.</span>
+                  <input
+                    type="color"
+                    value={overlay.strokeColor || "#000000"}
+                    onChange={(e) =>
+                      updateOverlay(overlay.id, { strokeColor: e.target.value })
+                    }
+                    className="w-6 h-5 bg-transparent border-0 cursor-pointer"
+                  />
+                </div>
               </div>
+
+              {overlays.length > 1 && (
+                <button
+                  onClick={() =>
+                    applyStyleToAllOverlays({
+                      fontFamily: overlay.fontFamily,
+                      fontSize: overlay.fontSize,
+                      color: overlay.color,
+                      strokeWidth: overlay.strokeWidth ?? 0,
+                      strokeColor: overlay.strokeColor || "#000000",
+                      bgOpacity: overlay.bgOpacity,
+                      y: overlay.y,
+                      position: overlay.position,
+                      animation: overlay.animation,
+                    })
+                  }
+                  className="w-full text-[11px] font-semibold bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 py-1.5 rounded-lg transition cursor-pointer"
+                >
+                  Aplicar este estilo a todos los textos ({overlays.length})
+                </button>
+              )}
             </AccordionSection>
 
             <AccordionSection title="Alineación y Posición" defaultOpen={true}>
@@ -1555,6 +1638,10 @@ export function Inspector() {
           </div>
         )}
       </div>
+
+      {textEditOpen && clip && (
+        <TextEditModal clip={clip} onClose={() => setTextEditOpen(false)} />
+      )}
     </aside>
   );
 }

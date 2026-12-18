@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
+  Columns2,
   Grid,
+  Maximize2,
   PanelRightClose,
   PanelRightOpen,
   Pause,
@@ -364,7 +366,7 @@ export function VideoPreview() {
     window.addEventListener("mouseup", onUp);
   };
 
-  const captureCurrentFrameDataUrl = (): string | null => {
+  const captureCurrentFrameDataUrl = (includeTexts = false): string | null => {
     const video = videoRef.current;
     if (!video || video.readyState < 2 || !video.videoWidth) return null;
     try {
@@ -374,6 +376,44 @@ export function VideoPreview() {
       const ctx = canvas.getContext("2d");
       if (!ctx) return null;
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      if (includeTexts && activeOverlays.length > 0) {
+        const scaleRatio = canvas.width / 1280;
+        for (const ov of activeOverlays) {
+          const px = ((ov.x ?? 50) / 100) * canvas.width;
+          const py = ((ov.y ?? 84) / 100) * canvas.height;
+          const fontPx = Math.max(20, Math.round(ov.fontSize * scaleRatio));
+          const family =
+            ov.fontFamily === "serif"
+              ? "Georgia, serif"
+              : ov.fontFamily === "mono"
+                ? "monospace"
+                : "sans-serif";
+          ctx.font = `bold ${fontPx}px ${family}`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          const metrics = ctx.measureText(ov.text);
+          if (ov.bgOpacity > 0.02) {
+            const padX = 18 * scaleRatio;
+            const padY = 10 * scaleRatio;
+            ctx.fillStyle = `rgba(0,0,0,${ov.bgOpacity})`;
+            ctx.fillRect(
+              px - metrics.width / 2 - padX,
+              py - fontPx / 2 - padY,
+              metrics.width + padX * 2,
+              fontPx + padY * 2
+            );
+          }
+          if ((ov.strokeWidth ?? 0) > 0) {
+            ctx.lineWidth = (ov.strokeWidth ?? 0) * 2.2 * scaleRatio;
+            ctx.strokeStyle = ov.strokeColor || "#000000";
+            ctx.strokeText(ov.text, px, py);
+          }
+          ctx.fillStyle = ov.color || "#FFFFFF";
+          ctx.fillText(ov.text, px, py);
+        }
+      }
+
       return canvas.toDataURL("image/png");
     } catch {
       return null;
@@ -381,7 +421,7 @@ export function VideoPreview() {
   };
 
   const handleFreezeFrame = () => {
-    const dataUrl = captureCurrentFrameDataUrl();
+    const dataUrl = captureCurrentFrameDataUrl(false);
     if (!dataUrl) {
       setSnapFeedback("Posiciona el cabezal sobre un video");
       setTimeout(() => setSnapFeedback(null), 2200);
@@ -393,14 +433,74 @@ export function VideoPreview() {
   };
 
   const handleDownloadSnapshot = () => {
-    const dataUrl = captureCurrentFrameDataUrl();
+    const dataUrl = captureCurrentFrameDataUrl(true);
     if (!dataUrl) return;
     const a = document.createElement("a");
     a.href = dataUrl;
     a.download = `miniatura_${currentTime.toFixed(1)}s.png`;
     a.click();
-    setSnapFeedback("Miniatura PNG descargada");
+    setSnapFeedback("Miniatura PNG descargada (con textos)");
     setTimeout(() => setSnapFeedback(null), 2200);
+  };
+
+  const [compareMode, setCompareMode] = useState(false);
+  const [compareSplit, setCompareSplit] = useState(50);
+  const compareCanvasRef = useRef<HTMLCanvasElement>(null);
+
+  // Dibuja el fotograma ORIGINAL sin filtros en el lado izquierdo cuando Comparar está activo
+  useEffect(() => {
+    if (!compareMode) return;
+    let rafId = 0;
+    const drawRaw = () => {
+      const video = videoRef.current;
+      const canvas = compareCanvasRef.current;
+      if (video && canvas && video.readyState >= 2 && video.videoWidth > 0) {
+        if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+        }
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        }
+      }
+      if (isPlaying) {
+        rafId = requestAnimationFrame(drawRaw);
+      }
+    };
+    drawRaw();
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [compareMode, isPlaying, currentTime, activeHit?.clip.id]);
+
+  const startCompareDrag = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const stage = stageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    const move = (ev: MouseEvent) => {
+      const pct = ((ev.clientX - rect.left) / rect.width) * 100;
+      setCompareSplit(Math.max(5, Math.min(95, pct)));
+    };
+    const up = () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+
+  const handleToggleFullscreen = () => {
+    const el = stageRef.current;
+    if (!el) return;
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else {
+      el.requestFullscreen?.().catch(() => {});
+    }
   };
 
   const frameClass =
@@ -563,6 +663,20 @@ export function VideoPreview() {
           </button>
 
           <button
+            onClick={() => setCompareMode((v) => !v)}
+            disabled={!activeHit}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium transition cursor-pointer disabled:opacity-35 ${
+              compareMode
+                ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-300"
+                : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800"
+            }`}
+            title="Comparar Original vs Editado (Color + HD+)"
+          >
+            <Columns2 className="w-3.5 h-3.5" />
+            <span>Comparar</span>
+          </button>
+
+          <button
             onClick={() => setShowSafeArea(!showSafeArea)}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium transition cursor-pointer ${
               showSafeArea
@@ -572,6 +686,15 @@ export function VideoPreview() {
           >
             <Grid className="w-3.5 h-3.5" />
             <span>Guías</span>
+          </button>
+
+          <button
+            onClick={handleToggleFullscreen}
+            disabled={!activeHit}
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300 text-[11px] font-medium transition cursor-pointer disabled:opacity-35"
+            title="Ver lienzo en pantalla completa"
+          >
+            <Maximize2 className="w-3.5 h-3.5 text-zinc-300" />
           </button>
 
           <button
@@ -595,14 +718,56 @@ export function VideoPreview() {
           className={`relative bg-black rounded-lg overflow-hidden border border-zinc-800 shadow-[0_0_45px_rgba(0,0,0,0.85)] flex items-center justify-center select-none ${frameClass}`}
         >
           {activeHit && !tracks.V1.hidden ? (
-            <video
-              ref={videoRef}
-              playsInline
-              style={videoStyle}
-              className={`w-full h-full pointer-events-none ${
-                activeHit.clip.fitMode === "cover" ? "object-cover" : "object-contain"
-              }`}
-            />
+            <>
+              {/* Fondo Blur Fill (para videos horizontales en formato 9:16 o 1:1 sin barras negras) */}
+              {activeHit.clip.fitMode === "blur-fill" && (
+                <div
+                  className="absolute inset-0 scale-110 blur-2xl opacity-75 pointer-events-none bg-center bg-cover"
+                  style={{
+                    backgroundImage: activeHit.clip.thumbnailUrl
+                      ? `url(${activeHit.clip.thumbnailUrl})`
+                      : "radial-gradient(circle, #1e293b 0%, #09090b 100%)",
+                  }}
+                />
+              )}
+              <video
+                ref={videoRef}
+                playsInline
+                style={videoStyle}
+                className={`relative z-[1] w-full h-full pointer-events-none ${
+                  activeHit.clip.fitMode === "cover" ? "object-cover" : "object-contain"
+                }`}
+              />
+              {/* Comparador Antes / Después (lado izquierdo = Original sin filtros) */}
+              {compareMode && (
+                <>
+                  <canvas
+                    ref={compareCanvasRef}
+                    className={`absolute inset-0 z-[5] w-full h-full pointer-events-none ${
+                      activeHit.clip.fitMode === "cover" ? "object-cover" : "object-contain"
+                    }`}
+                    style={{
+                      clipPath: `inset(0 ${100 - compareSplit}% 0 0)`,
+                    }}
+                  />
+                  <div
+                    onMouseDown={startCompareDrag}
+                    className="absolute top-0 bottom-0 z-40 w-1 bg-cyan-400 shadow-[0_0_12px_rgba(34,211,238,0.9)] cursor-ew-resize"
+                    style={{ left: `${compareSplit}%` }}
+                  >
+                    <div className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-6 h-6 rounded-full bg-cyan-400 text-zinc-950 font-bold text-[10px] flex items-center justify-center shadow-lg">
+                      ↔
+                    </div>
+                  </div>
+                  <span className="absolute top-2 left-2 z-40 px-1.5 py-0.5 rounded bg-black/75 text-[9px] font-semibold uppercase tracking-wider text-zinc-300 pointer-events-none">
+                    Original
+                  </span>
+                  <span className="absolute top-2 right-2 z-40 px-1.5 py-0.5 rounded bg-emerald-500/85 text-[9px] font-semibold uppercase tracking-wider text-zinc-950 pointer-events-none">
+                    Editado (HD+)
+                  </span>
+                </>
+              )}
+            </>
           ) : (
             <div className="text-center px-6 text-zinc-500 space-y-1.5">
               <p className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
@@ -752,6 +917,11 @@ export function VideoPreview() {
                   color: ov.color,
                   fontSize: `${Math.max(14, Math.round(ov.fontSize * 0.42))}px`,
                   backgroundColor: `rgba(0, 0, 0, ${ov.bgOpacity})`,
+                  WebkitTextStroke:
+                    (ov.strokeWidth ?? 0) > 0
+                      ? `${Math.max(1, Math.round((ov.strokeWidth ?? 0) * 0.65))}px ${ov.strokeColor || "#000000"}`
+                      : undefined,
+                  paintOrder: "stroke fill",
                   textShadow: "0 2px 6px rgba(0,0,0,0.85)",
                   opacity: animOpacity,
                   transform: `translate(-50%, -50%) scale(${animScale})`,

@@ -36,6 +36,7 @@ cpu_image = (
         "pydantic>=2.9.0",
         "google-api-python-client>=2.150.0",
         "google-auth>=2.35.0",
+        "edge-tts>=6.1.12",
     )
     .add_local_python_source("drive_client", "ffmpeg_engine")
 )
@@ -160,8 +161,14 @@ def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
             safe_name = "".join(c if c.isalnum() or c in "-_ " else "_" for c in project_name).strip()
             timestamp = time.strftime("%Y%m%d_%H%M%S")
             export_format = str(timeline.get("exportFormat", "mp4")).lower()
-            ext = "mp3" if export_format == "mp3" else "mp4"
-            mime = "audio/mpeg" if export_format == "mp3" else "video/mp4"
+            ext = "mp3" if export_format == "mp3" else "gif" if export_format == "gif" else "mp4"
+            mime = (
+                "audio/mpeg"
+                if export_format == "mp3"
+                else "image/gif"
+                if export_format == "gif"
+                else "video/mp4"
+            )
             output_filename = f"{safe_name}_{timestamp}.{ext}"
             local_output = os.path.join(tmp, output_filename)
 
@@ -283,6 +290,8 @@ def transcribe_clip_task(
                         "text": txt,
                         "startTime": round(timeline_offset + seg.start, 2),
                         "endTime": round(timeline_offset + max(seg.end, seg.start + 0.4), 2),
+                        "sourceStart": round(max(0.0, source_start + seg.start), 3),
+                        "sourceEnd": round(max(source_start + seg.end, source_start + seg.start + 0.35), 3),
                     }
                 )
 
@@ -344,7 +353,7 @@ def web_api():
 
     from drive_client import DriveClient
 
-    api = FastAPI(title="Mi Editor de Video API", version="2.1.0")
+    api = FastAPI(title="Mi Editor de Video API", version="3.0.0")
     api.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -386,9 +395,14 @@ def web_api():
         noiseDb: float = -32.0
         minSilenceDur: float = 0.45
 
+    class TTSRequest(BaseModel):
+        text: str
+        voice: str = "es-MX-DaliaNeural"
+        rate: str = "+0%"
+
     @api.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"ok": True, "service": APP_NAME, "version": "2.1.0"}
+        return {"ok": True, "service": APP_NAME, "version": "3.0.0"}
 
     @api.get("/api/drive/files", dependencies=[Depends(verify_secret)])
     def list_drive_files() -> dict[str, Any]:
@@ -480,6 +494,52 @@ def web_api():
         )
         return {"segments": segments}
 
+    @api.post("/api/tts", dependencies=[Depends(verify_secret)])
+    async def generate_tts_voiceover(req: TTSRequest) -> dict[str, Any]:
+        import edge_tts
+
+        clean_text = req.text.strip()
+        if not clean_text:
+            raise HTTPException(status_code=400, detail="Escribe el texto para narrar.")
+        if len(clean_text) > 3000:
+            raise HTTPException(status_code=400, detail="El texto supera el límite de 3000 caracteres.")
+
+        drive = DriveClient()
+        folders = drive.ensure_workspace()
+        ts = time.strftime("%H%M%S")
+        short_voice = req.voice.split("-")[-1].replace("Neural", "")
+        filename = f"VozIA_{short_voice}_{ts}.mp3"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_mp3 = os.path.join(tmp, filename)
+            comm = edge_tts.Communicate(clean_text, voice=req.voice, rate=req.rate)
+            await comm.save(out_mp3)
+
+            file_size = os.path.getsize(out_mp3)
+            # Estimación precisa de duración MP3 (Edge-TTS genera 48 kbps constante -> ~6000 bytes/s)
+            est_duration = max(1.0, round(file_size / 6000.0, 2))
+
+            uploaded = drive.upload_file(
+                out_mp3,
+                filename=filename,
+                folder_id=folders["originals"],
+                mime_type="audio/mpeg",
+                overwrite=False,
+            )
+
+            cache_dir = Path("/cache/proxies")
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_path = cache_dir / f"{uploaded['id']}.mp3"
+            with open(out_mp3, "rb") as src_f, open(cache_path, "wb") as dst_f:
+                dst_f.write(src_f.read())
+            proxy_volume.commit()
+
+            return {
+                "file": uploaded,
+                "proxyId": uploaded["id"],
+                "duration": est_duration,
+            }
+
     @api.get("/api/proxy-stream/{proxy_file_id}", dependencies=[Depends(verify_secret)])
     def stream_proxy(proxy_file_id: str, request: Request):
         proxy_volume.reload()
@@ -487,10 +547,16 @@ def web_api():
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_path = cache_dir / f"{proxy_file_id}.mp4"
         alt_bin = cache_dir / f"{proxy_file_id}.bin"
-        if alt_bin.exists():
-            cache_path = alt_bin
-
+        alt_mp3 = cache_dir / f"{proxy_file_id}.mp3"
         media_type = "video/mp4"
+
+        if alt_mp3.exists():
+            cache_path = alt_mp3
+            media_type = "audio/mpeg"
+        elif alt_bin.exists():
+            cache_path = alt_bin
+            media_type = "image/png"
+
         if not cache_path.exists():
             drive = DriveClient()
             meta = (
@@ -502,10 +568,11 @@ def web_api():
             if mt.startswith("image/"):
                 cache_path = alt_bin
                 media_type = mt
+            elif mt.startswith("audio/"):
+                cache_path = alt_mp3
+                media_type = mt
             drive.download_file(proxy_file_id, str(cache_path))
             proxy_volume.commit()
-        elif cache_path == alt_bin:
-            media_type = "image/png"
 
         file_size = cache_path.stat().st_size
         range_header = request.headers.get("range")
