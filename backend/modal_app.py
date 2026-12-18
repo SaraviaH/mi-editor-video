@@ -18,6 +18,8 @@ import modal
 
 APP_NAME = "mi-editor-video"
 SECRET_NAME = "mi-editor-secrets"
+# Usa GPU="T4" si agregas método de pago en Modal; por defecto usa 4 vCPU + 8 GB RAM sin tarjeta
+WORKER_GPU = os.environ.get("MODAL_GPU") or None
 
 app = modal.App(APP_NAME)
 proxy_volume = modal.Volume.from_name("mi-editor-proxies", create_if_missing=True)
@@ -56,7 +58,9 @@ def _update_job(job_id: str, **fields: Any) -> None:
 
 @app.function(
     image=gpu_image,
-    gpu="T4",
+    gpu=WORKER_GPU,
+    cpu=4.0,
+    memory=8192,
     timeout=1800,
     secrets=[app_secret],
     volumes={"/cache": proxy_volume},
@@ -114,7 +118,9 @@ def generate_proxy_task(job_id: str, source_file_id: str, source_name: str) -> N
 
 @app.function(
     image=gpu_image,
-    gpu="T4",
+    gpu=WORKER_GPU,
+    cpu=4.0,
+    memory=8192,
     timeout=1800,
     secrets=[app_secret],
 )
