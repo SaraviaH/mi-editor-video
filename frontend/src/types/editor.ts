@@ -1,10 +1,26 @@
 export type AspectRatio = "16:9" | "9:16" | "1:1";
-export type MediaKind = "video" | "audio";
+export type MediaKind = "video" | "audio" | "image";
 export type AudioTrackId = "A1" | "A2";
 export type ToolMode = "select" | "razor";
+export type FitMode = "contain" | "cover";
+export type TransitionType =
+  | "none"
+  | "fade"
+  | "dissolve"
+  | "slide-left"
+  | "slide-right"
+  | "zoom";
+export type FilterPresetId =
+  | "normal"
+  | "cinema"
+  | "bw"
+  | "vintage"
+  | "vivid"
+  | "cold"
+  | "dramatic";
 
 export interface MediaAsset {
-  id: string; // Google Drive fileId o id local
+  id: string;
   name: string;
   kind: MediaKind;
   origin: "drive" | "local";
@@ -13,8 +29,8 @@ export interface MediaAsset {
   hasProxy: boolean;
   proxyId?: string | null;
   previewUrl?: string;
-  thumbnailUrl?: string; // Miniatura extraída del video
-  waveform?: number[]; // Picos normalizados 0..1 para forma de onda
+  thumbnailUrl?: string;
+  waveform?: number[];
   duration: number;
   width?: number;
   height?: number;
@@ -33,9 +49,34 @@ export interface TimelineClip {
   volume: number; // 0.0 .. 2.0
   muted: boolean;
   speed: number; // 0.25 .. 4.0
-  brightness: number; // -0.5 .. 0.5 (default 0)
-  contrast: number; // 0.5 .. 2.0 (default 1)
-  saturation: number; // 0.0 .. 2.5 (default 1)
+  reverse: boolean;
+  // Recorte (Crop %)
+  cropTop: number; // 0 .. 45
+  cropBottom: number; // 0 .. 45
+  cropLeft: number; // 0 .. 45
+  cropRight: number; // 0 .. 45
+  // Transformación
+  fitMode: FitMode;
+  scale: number; // 0.5 .. 3.0
+  posX: number; // -50 .. 50 (%)
+  posY: number; // -50 .. 50 (%)
+  rotation: number; // 0, 90, 180, 270
+  flipH: boolean;
+  flipV: boolean;
+  // Color & Efectos
+  filterPreset: FilterPresetId;
+  brightness: number; // -0.5 .. 0.5
+  contrast: number; // 0.5 .. 2.0
+  saturation: number; // 0.0 .. 2.5
+  hue: number; // -180 .. 180
+  blur: number; // 0 .. 20
+  sepia: number; // 0 .. 1
+  vignette: boolean;
+  opacity: number; // 0.1 .. 1.0
+  // Transiciones
+  transitionIn: TransitionType;
+  transitionOut: "none" | "fade";
+  transitionDuration: number; // 0.2 .. 2.0
   color: string;
 }
 
@@ -50,11 +91,26 @@ export interface AudioClip {
   sourceDuration: number;
   sourceStart: number;
   sourceEnd: number;
-  timelineStart: number; // posición libre en segundos sobre la línea de tiempo
+  timelineStart: number;
   volume: number; // 0.0 .. 2.0
   muted: boolean;
-  fadeIn: number; // segundos
-  fadeOut: number; // segundos
+  fadeIn: number;
+  fadeOut: number;
+  extractedFromVideo?: boolean;
+}
+
+export interface ImageOverlay {
+  id: string;
+  sourceId: string;
+  name: string;
+  origin: "drive" | "local";
+  previewUrl: string;
+  startTime: number;
+  endTime: number;
+  x: number; // 0 .. 100 (%)
+  y: number; // 0 .. 100 (%)
+  scale: number; // 10 .. 150 (% ancho)
+  opacity: number; // 0.1 .. 1.0
 }
 
 export interface TextOverlay {
@@ -63,8 +119,18 @@ export interface TextOverlay {
   startTime: number;
   endTime: number;
   fontSize: number;
+  fontFamily: "sans" | "serif" | "mono";
   color: string;
+  bgOpacity: number; // 0 .. 1
   position: "top" | "center" | "bottom";
+  animation: "none" | "fade" | "pop";
+}
+
+export interface TimelineMarker {
+  id: string;
+  time: number;
+  label: string;
+  color: string;
 }
 
 export interface TrackControlState {
@@ -87,9 +153,29 @@ export interface TimelineProjectPayload {
     volume: number;
     muted: boolean;
     speed: number;
+    reverse: boolean;
+    cropTop: number;
+    cropBottom: number;
+    cropLeft: number;
+    cropRight: number;
+    fitMode: FitMode;
+    scale: number;
+    posX: number;
+    posY: number;
+    rotation: number;
+    flipH: boolean;
+    flipV: boolean;
     brightness: number;
     contrast: number;
     saturation: number;
+    hue: number;
+    blur: number;
+    sepia: number;
+    vignette: boolean;
+    opacity: number;
+    transitionIn: TransitionType;
+    transitionOut: "none" | "fade";
+    transitionDuration: number;
   }>;
   audioClips: Array<{
     id: string;
@@ -104,13 +190,27 @@ export interface TimelineProjectPayload {
     fadeIn: number;
     fadeOut: number;
   }>;
+  imageOverlays: Array<{
+    id: string;
+    sourceId: string;
+    name: string;
+    startTime: number;
+    endTime: number;
+    x: number;
+    y: number;
+    scale: number;
+    opacity: number;
+  }>;
   overlays: Array<{
     id: string;
     text: string;
     startTime: number;
     endTime: number;
     fontSize: number;
+    fontFamily: "sans" | "serif" | "mono";
     color: string;
+    bgOpacity: number;
+    xExpr: string;
     yExpr: string;
   }>;
 }

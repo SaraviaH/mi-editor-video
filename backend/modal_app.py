@@ -130,7 +130,8 @@ def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
 
         clips = timeline.get("clips", [])
         audio_clips = timeline.get("audioClips", [])
-        unique_ids = list({c["sourceId"] for c in [*clips, *audio_clips]})
+        image_overlays = timeline.get("imageOverlays", [])
+        unique_ids = list({c["sourceId"] for c in [*clips, *audio_clips, *image_overlays]})
 
         with tempfile.TemporaryDirectory() as tmp:
             source_paths: dict[str, str] = {}

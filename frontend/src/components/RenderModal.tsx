@@ -21,6 +21,7 @@ export function RenderModal({
   const {
     clips,
     audioClips,
+    imageOverlays,
     overlays,
     connection,
     exportProjectPayload,
@@ -33,7 +34,8 @@ export function RenderModal({
 
   const hasLocalOnly =
     clips.some((c) => c.origin === "local") ||
-    audioClips.some((a) => a.origin === "local");
+    audioClips.some((a) => a.origin === "local") ||
+    imageOverlays.some((i) => i.origin === "local");
 
   useEffect(() => {
     if (!job || job.status === "done" || job.status === "error") return;
@@ -100,7 +102,7 @@ export function RenderModal({
           </p>
           <p>
             <span className="text-zinc-500">Contenido:</span> {clips.length} video(s) ·{" "}
-            {audioClips.length} audio(s) · {overlays.length} texto(s)
+            {audioClips.length} audio(s) · {imageOverlays.length} img · {overlays.length} texto(s)
           </p>
           <p>
             <span className="text-zinc-500">Destino:</span> Google Drive →{" "}
@@ -112,9 +114,9 @@ export function RenderModal({
           <div className="flex items-start gap-2 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 p-3 rounded-lg">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
             <span>
-              Tu timeline contiene archivos cargados localmente. Para renderizar con GPU
-              en Modal, conecta tu cuenta de Modal y súbelos a{" "}
-              <code>MiEditorVideo/01_Originales</code> en Google Drive.
+              Tu timeline contiene medios cargados localmente. Para renderizar con GPU en
+              Modal, conecta Modal y súbelos a <code>MiEditorVideo/01_Originales</code> en
+              Google Drive.
             </span>
           </div>
         )}

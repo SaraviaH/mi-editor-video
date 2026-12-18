@@ -1,4 +1,81 @@
-import { MediaAsset, MediaKind } from "../types/editor";
+import { FilterPresetId, MediaAsset, MediaKind } from "../types/editor";
+
+export const FILTER_PRESETS: Record<
+  FilterPresetId,
+  {
+    label: string;
+    brightness: number;
+    contrast: number;
+    saturation: number;
+    hue: number;
+    sepia: number;
+    vignette: boolean;
+  }
+> = {
+  normal: {
+    label: "Normal",
+    brightness: 0,
+    contrast: 1,
+    saturation: 1,
+    hue: 0,
+    sepia: 0,
+    vignette: false,
+  },
+  cinema: {
+    label: "Cine",
+    brightness: -0.03,
+    contrast: 1.22,
+    saturation: 1.15,
+    hue: -6,
+    sepia: 0.1,
+    vignette: true,
+  },
+  bw: {
+    label: "B & N",
+    brightness: 0,
+    contrast: 1.25,
+    saturation: 0,
+    hue: 0,
+    sepia: 0,
+    vignette: true,
+  },
+  vintage: {
+    label: "Vintage",
+    brightness: 0.04,
+    contrast: 0.92,
+    saturation: 0.78,
+    hue: 6,
+    sepia: 0.55,
+    vignette: true,
+  },
+  vivid: {
+    label: "Vívido",
+    brightness: 0.04,
+    contrast: 1.15,
+    saturation: 1.55,
+    hue: 0,
+    sepia: 0,
+    vignette: false,
+  },
+  cold: {
+    label: "Nocturno",
+    brightness: -0.05,
+    contrast: 1.12,
+    saturation: 0.9,
+    hue: -18,
+    sepia: 0,
+    vignette: true,
+  },
+  dramatic: {
+    label: "Dramático",
+    brightness: -0.08,
+    contrast: 1.45,
+    saturation: 0.72,
+    hue: 0,
+    sepia: 0.08,
+    vignette: true,
+  },
+};
 
 export function detectMediaKind(file: { type?: string; name: string }): MediaKind | null {
   const mime = (file.type || "").toLowerCase();
@@ -9,6 +86,9 @@ export function detectMediaKind(file: { type?: string; name: string }): MediaKin
   }
   if (mime.startsWith("audio/") || ["mp3", "wav", "m4a", "ogg", "aac", "flac"].includes(ext)) {
     return "audio";
+  }
+  if (mime.startsWith("image/") || ["png", "jpg", "jpeg", "webp", "gif"].includes(ext)) {
+    return "image";
   }
   return null;
 }
@@ -89,7 +169,6 @@ export async function extractAudioMetadataAndWaveform(
   url: string,
   buckets = 96
 ): Promise<{ duration: number; waveform: number[] }> {
-  // Leer duración básica por elemento <audio>
   const durationFromEl = await new Promise<number>((resolve) => {
     const audio = document.createElement("audio");
     audio.preload = "metadata";
@@ -99,11 +178,12 @@ export async function extractAudioMetadataAndWaveform(
     audio.src = url;
   });
 
-  // Extraer picos reales para archivos ligeros (< 45 MB) para no cargar la RAM
   if (file.size <= 45 * 1024 * 1024) {
     try {
       const arrayBuffer = await file.arrayBuffer();
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new AudioCtx();
       const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
       const channel = decoded.getChannelData(0);
@@ -127,7 +207,7 @@ export async function extractAudioMetadataAndWaveform(
         waveform: peaks.map((p) => Math.max(0.08, p / maxPeak)),
       };
     } catch {
-      // Fallback visual suave si el códec no lo decodifica WebAudio
+      // Fallback
     }
   }
 
@@ -140,7 +220,7 @@ export async function extractAudioMetadataAndWaveform(
 export function generateFallbackWaveform(buckets = 80): number[] {
   const out: number[] = [];
   for (let i = 0; i < buckets; i++) {
-    const v = 0.25 + 0.55 * Math.abs(Math.sin(i * 0.45) * Math.cos(i * 0.17));
+    const v = 0.22 + 0.62 * Math.abs(Math.sin(i * 0.45) * Math.cos(i * 0.17));
     out.push(Number(v.toFixed(2)));
   }
   return out;
@@ -151,6 +231,21 @@ export async function createLocalAssetFromFile(file: File): Promise<MediaAsset |
   if (!kind) return null;
 
   const blobUrl = URL.createObjectURL(file);
+
+  if (kind === "image") {
+    return {
+      id: `local_${crypto.randomUUID().slice(0, 8)}`,
+      name: file.name,
+      kind: "image",
+      origin: "local",
+      mimeType: file.type || "image/png",
+      size: file.size,
+      hasProxy: true,
+      previewUrl: blobUrl,
+      thumbnailUrl: blobUrl,
+      duration: 4,
+    };
+  }
 
   if (kind === "video") {
     const meta = await extractVideoMetadataAndThumb(blobUrl);
@@ -164,6 +259,7 @@ export async function createLocalAssetFromFile(file: File): Promise<MediaAsset |
       hasProxy: true,
       previewUrl: blobUrl,
       thumbnailUrl: meta.thumbnailUrl,
+      waveform: generateFallbackWaveform(80),
       duration: meta.duration,
       width: meta.width,
       height: meta.height,

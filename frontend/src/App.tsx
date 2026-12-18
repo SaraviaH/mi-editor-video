@@ -15,7 +15,7 @@ export default function App() {
   const [renderOpen, setRenderOpen] = useState(false);
   const [globalDragging, setGlobalDragging] = useState(false);
 
-  // Atajos de teclado estilo Premiere / CapCut
+  // Atajos de teclado Pro (Espacio, V, C, S, M, Supr, Ctrl+Z/Y)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -41,6 +41,9 @@ export default function App() {
       } else if (key === "s" && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         state.splitAtTime();
+      } else if (key === "m" && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        state.addMarker();
       } else if (e.key === "Delete" || e.key === "Backspace") {
         if (state.selectedClipId) {
           e.preventDefault();
@@ -48,6 +51,9 @@ export default function App() {
         } else if (state.selectedAudioId) {
           e.preventDefault();
           state.deleteAudioClip(state.selectedAudioId);
+        } else if (state.selectedImageId) {
+          e.preventDefault();
+          state.deleteImageOverlay(state.selectedImageId);
         } else if (state.selectedOverlayId) {
           e.preventDefault();
           state.deleteOverlay(state.selectedOverlayId);
@@ -66,7 +72,7 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Drag & Drop global en toda la ventana para soltar videos y audios directo al editor
+  // Drag & Drop global para soltar videos, audios e imágenes directo al editor
   useEffect(() => {
     let dragCounter = 0;
 
@@ -88,7 +94,6 @@ export default function App() {
     const onDrop = async (e: DragEvent) => {
       dragCounter = 0;
       setGlobalDragging(false);
-      // Si el drop no lo manejó una pista o el MediaBin, importarlo y añadirlo directo al timeline
       if (e.defaultPrevented) return;
       if (!e.dataTransfer?.files?.length) return;
       e.preventDefault();
@@ -101,6 +106,8 @@ export default function App() {
         state.addLocalAsset(asset);
         if (asset.kind === "video") {
           state.addClipFromAsset(asset);
+        } else if (asset.kind === "image") {
+          state.addImageOverlayFromAsset(asset);
         } else {
           state.addAudioFromAsset(asset, "A1");
         }
@@ -134,16 +141,15 @@ export default function App() {
 
       <Timeline />
 
-      {/* Overlay visual al arrastrar archivos desde el explorador de Windows */}
       {globalDragging && (
         <div className="fixed inset-0 z-40 pointer-events-none bg-cyan-950/55 backdrop-blur-[2px] border-4 border-dashed border-cyan-400 flex items-center justify-center">
           <div className="bg-zinc-950/90 border border-cyan-500/50 rounded-2xl px-8 py-6 text-center shadow-2xl space-y-2">
             <UploadCloud className="w-10 h-10 text-cyan-400 mx-auto" />
             <p className="text-base font-semibold text-white">
-              Suelta tus videos o audios aquí
+              Suelta tus videos, audios o imágenes aquí
             </p>
             <p className="text-xs text-zinc-400">
-              Se importarán automáticamente listos para editar en el timeline
+              Se importarán automáticamente listos para editar en sus pistas
             </p>
           </div>
         </div>

@@ -5,6 +5,7 @@ import {
   Film,
   GripVertical,
   HardDrive,
+  Image as ImageIcon,
   Loader2,
   Music,
   Plus,
@@ -45,9 +46,10 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
     updateAsset,
     addClipFromAsset,
     addAudioFromAsset,
+    addImageOverlayFromAsset,
   } = useEditorStore();
 
-  const [filter, setFilter] = useState<"all" | "video" | "audio">("all");
+  const [filter, setFilter] = useState<"all" | "video" | "audio" | "image">("all");
   const [loadingDrive, setLoadingDrive] = useState(false);
   const [uploadingCount, setUploadingCount] = useState(0);
   const [dragOverBin, setDragOverBin] = useState(false);
@@ -156,10 +158,10 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
             name: uploaded.file.name,
             kind,
             origin: "drive",
-            mimeType: file.type || (kind === "audio" ? "audio/mpeg" : "video/mp4"),
+            mimeType: file.type || "application/octet-stream",
             size: file.size,
             hasProxy: false,
-            duration: 10,
+            duration: kind === "image" ? 4 : 10,
           };
           addLocalAsset(cloudAsset);
           setProxyJobs((prev) => ({
@@ -194,6 +196,7 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
   );
   const videoCount = assets.filter((a) => a.kind === "video").length;
   const audioCount = assets.filter((a) => a.kind === "audio").length;
+  const imageCount = assets.filter((a) => a.kind === "image").length;
 
   return (
     <aside
@@ -205,11 +208,10 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
       }}
       onDragLeave={() => setDragOverBin(false)}
       onDrop={handleDropFiles}
-      className={`w-80 border-r border-zinc-800/90 bg-[#0c0c0f] flex flex-col shrink-0 min-h-0 transition ${
+      className={`w-76 border-r border-zinc-800/90 bg-[#0c0c0f] flex flex-col shrink-0 min-h-0 transition ${
         dragOverBin ? "ring-2 ring-inset ring-cyan-400 bg-cyan-950/20" : ""
       }`}
     >
-      {/* Cabecera Medios */}
       <div className="p-3 border-b border-zinc-800/80 space-y-2.5">
         <div className="flex items-center justify-between">
           <h2 className="text-[11px] font-bold uppercase tracking-widest text-zinc-400">
@@ -219,19 +221,16 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
             onClick={handleSyncDrive}
             disabled={loadingDrive}
             className="inline-flex items-center gap-1 text-[11px] font-medium text-cyan-400 hover:text-cyan-300 cursor-pointer disabled:opacity-50"
-            title="Sincronizar con Google Drive"
           >
             <RefreshCw className={`w-3 h-3 ${loadingDrive ? "animate-spin" : ""}`} />
             <span>Sync Drive</span>
           </button>
         </div>
 
-        {/* Botones de importación */}
         <div className="grid grid-cols-2 gap-1.5">
           <button
             onClick={() => fileInputRef.current?.click()}
             className="flex items-center justify-center gap-1.5 text-xs font-medium bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-300 py-1.5 px-2 rounded-lg transition cursor-pointer"
-            title="Importar videos o audios desde tu PC"
           >
             <Upload className="w-3.5 h-3.5" />
             <span>Importar</span>
@@ -240,7 +239,6 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
             onClick={handleSyncDrive}
             disabled={loadingDrive}
             className="flex items-center justify-center gap-1.5 text-xs font-medium bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 py-1.5 px-2 rounded-lg transition cursor-pointer"
-            title="Cargar videos y audios desde Google Drive"
           >
             <Cloud className="w-3.5 h-3.5 text-indigo-400" />
             <span>Google Drive</span>
@@ -249,7 +247,7 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
             ref={fileInputRef}
             type="file"
             multiple
-            accept="video/*,audio/*"
+            accept="video/*,audio/*,image/*"
             onChange={(e) => {
               if (e.target.files) importFiles(e.target.files, false);
               e.target.value = "";
@@ -259,7 +257,7 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
         </div>
 
         {/* Pestañas de filtro */}
-        <div className="grid grid-cols-3 bg-zinc-900/90 border border-zinc-800/80 rounded-lg p-0.5 text-[11px]">
+        <div className="grid grid-cols-4 bg-zinc-900/90 border border-zinc-800/80 rounded-lg p-0.5 text-[10px]">
           <button
             onClick={() => setFilter("all")}
             className={`py-1 rounded-md transition cursor-pointer ${
@@ -268,7 +266,7 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
                 : "text-zinc-400 hover:text-zinc-200"
             }`}
           >
-            Todos ({assets.length})
+            Todo ({assets.length})
           </button>
           <button
             onClick={() => setFilter("video")}
@@ -278,7 +276,7 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
                 : "text-zinc-400 hover:text-zinc-200"
             }`}
           >
-            Video ({videoCount})
+            Vid ({videoCount})
           </button>
           <button
             onClick={() => setFilter("audio")}
@@ -288,7 +286,17 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
                 : "text-zinc-400 hover:text-zinc-200"
             }`}
           >
-            Audio ({audioCount})
+            Aud ({audioCount})
+          </button>
+          <button
+            onClick={() => setFilter("image")}
+            className={`py-1 rounded-md transition cursor-pointer ${
+              filter === "image"
+                ? "bg-zinc-800 text-fuchsia-300 font-semibold"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            Img ({imageCount})
           </button>
         </div>
 
@@ -306,7 +314,6 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
         )}
       </div>
 
-      {/* Lista de medios con miniaturas y Drag & Drop al Timeline */}
       <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
         {filteredAssets.length === 0 ? (
           <div
@@ -317,17 +324,18 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
               <Upload className="w-4 h-4 text-cyan-400" />
             </div>
             <p className="text-xs font-medium text-zinc-200">
-              Arrastra tus videos o audios aquí
+              Arrastra videos, audios o logos aquí
             </p>
             <p className="text-[11px] text-zinc-500 leading-relaxed">
-              Soporta MP4, MOV, WebM, MP3, WAV, M4A. Luego arrástralos directo a las
-              pistas del timeline.
+              MP4, MOV, MP3, WAV, PNG, JPG. Luego arrástralos directo a las pistas del
+              timeline.
             </p>
           </div>
         ) : (
           filteredAssets.map((asset) => {
             const job = proxyJobs[asset.id];
             const isAudio = asset.kind === "audio";
+            const isImage = asset.kind === "image";
 
             return (
               <div
@@ -341,7 +349,6 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
                   asset.hasProxy ? "cursor-grab active:cursor-grabbing" : ""
                 }`}
               >
-                {/* Miniatura o Forma de Onda */}
                 <div className="relative h-24 bg-zinc-950 flex items-center justify-center overflow-hidden">
                   {isAudio ? (
                     <div className="w-full h-full px-3 flex items-center gap-[2px] bg-gradient-to-br from-emerald-950/60 to-zinc-950">
@@ -358,20 +365,29 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
                       </div>
                     </div>
                   ) : asset.thumbnailUrl ? (
-                    <img
-                      src={asset.thumbnailUrl}
-                      alt={asset.name}
-                      className="w-full h-full object-cover"
-                      draggable={false}
-                    />
+                    <>
+                      <img
+                        src={asset.thumbnailUrl}
+                        alt={asset.name}
+                        className="w-full h-full object-cover"
+                        draggable={false}
+                      />
+                      {isImage && (
+                        <div className="absolute top-2 left-2 inline-flex items-center gap-1 text-[10px] font-semibold bg-fuchsia-500/25 text-fuchsia-200 border border-fuchsia-400/40 px-1.5 py-0.5 rounded backdrop-blur-sm">
+                          <ImageIcon className="w-2.5 h-2.5" />
+                          IMG
+                        </div>
+                      )}
+                    </>
                   ) : (
                     <Film className="w-7 h-7 text-zinc-700" />
                   )}
 
-                  {/* Badges flotantes */}
-                  <div className="absolute bottom-1.5 right-1.5 bg-black/80 text-zinc-100 font-mono text-[10px] px-1.5 py-0.5 rounded">
-                    {formatDuration(asset.duration)}
-                  </div>
+                  {!isImage && (
+                    <div className="absolute bottom-1.5 right-1.5 bg-black/80 text-zinc-100 font-mono text-[10px] px-1.5 py-0.5 rounded">
+                      {formatDuration(asset.duration)}
+                    </div>
+                  )}
                   <div className="absolute top-1.5 right-1.5 bg-black/75 text-zinc-300 text-[10px] px-1.5 py-0.5 rounded inline-flex items-center gap-1">
                     {asset.origin === "drive" ? (
                       <Cloud className="w-2.5 h-2.5 text-cyan-400" />
@@ -381,25 +397,21 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
                     {formatBytes(asset.size)}
                   </div>
 
-                  {/* Botón rápido '+' al pasar mouse */}
                   {asset.hasProxy && !job && (
                     <button
-                      onClick={() =>
-                        isAudio
-                          ? addAudioFromAsset(asset, "A1")
-                          : addClipFromAsset(asset)
-                      }
+                      onClick={() => {
+                        if (isAudio) addAudioFromAsset(asset, "A1");
+                        else if (isImage) addImageOverlayFromAsset(asset);
+                        else addClipFromAsset(asset);
+                      }}
                       className="absolute bottom-1.5 left-1.5 w-6 h-6 rounded-md bg-cyan-500 hover:bg-cyan-400 text-zinc-950 flex items-center justify-center shadow-lg opacity-90 group-hover:opacity-100 transition cursor-pointer"
-                      title={
-                        isAudio ? "Añadir a pista de Audio A1" : "Añadir a pista de Video V1"
-                      }
+                      title="Añadir al timeline"
                     >
                       <Plus className="w-4 h-4 stroke-[2.5]" />
                     </button>
                   )}
                 </div>
 
-                {/* Pie de tarjeta */}
                 <div className="p-2 space-y-1.5">
                   <div className="flex items-center gap-1">
                     {asset.hasProxy && (

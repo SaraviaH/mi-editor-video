@@ -119,7 +119,11 @@ class DriveClient:
         media_items: list[dict[str, Any]] = []
         for f in originals:
             mime = f.get("mimeType", "")
-            if not (mime.startswith("video/") or mime.startswith("audio/")):
+            if not (
+                mime.startswith("video/")
+                or mime.startswith("audio/")
+                or mime.startswith("image/")
+            ):
                 continue
             proxy = proxy_by_source.get(f["id"])
             meta: dict[str, Any] = {}
