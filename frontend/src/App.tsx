@@ -121,6 +121,16 @@ export default function App() {
           state.setPlaybackSpeed(1);
           state.setIsPlaying(true);
         }
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        state.setIsPlaying(false);
+        const step = e.shiftKey ? 1 : 1 / (state.fps || 30);
+        state.setCurrentTime(Math.max(0, state.currentTime - step));
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        state.setIsPlaying(false);
+        const step = e.shiftKey ? 1 : 1 / (state.fps || 30);
+        state.setCurrentTime(state.currentTime + step);
       } else if (key === "v" && !e.ctrlKey && !e.metaKey) {
         state.setActiveTool("select");
       } else if (key === "c" && !e.ctrlKey && !e.metaKey) {

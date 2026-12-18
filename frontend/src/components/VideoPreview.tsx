@@ -3,6 +3,7 @@ import {
   Camera,
   Columns2,
   Grid,
+  Loader2,
   Maximize2,
   PanelRightClose,
   PanelRightOpen,
@@ -22,6 +23,11 @@ import {
   getVideoOverlayDuration,
   useEditorStore,
 } from "../store/useEditorStore";
+import {
+  getPlayableUrl,
+  subscribeProxyCache,
+  warmProxyInBackground,
+} from "../utils/proxyCache";
 
 function formatSMPTE(sec: number, fps = 30): string {
   const safe = Math.max(0, sec);
@@ -70,15 +76,141 @@ export function VideoPreview() {
   const pipVideoRef = useRef<HTMLVideoElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const audioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
-  const activeUrlRef = useRef<string>("");
-  const activePipUrlRef = useRef<string>("");
-  const lastFrameTsRef = useRef<number | null>(null);
 
+  // Estado interno del motor de sincronización (sin fugas ni carreras de seek)
+  const loadedSrcRef = useRef<string>("");
+  const loadedLogicalUrlRef = useRef<string>("");
+  const pendingSeekRef = useRef<number | null>(null);
+  const videoClockDrivenRef = useRef<boolean>(false);
+  const activePipUrlRef = useRef<string>("");
+  const pendingPipSeekRef = useRef<number | null>(null);
+  const lastFrameTsRef = useRef<number | null>(null);
+  const bufferTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [cacheVersion, setCacheVersion] = useState(0);
   const [snapFeedback, setSnapFeedback] = useState<string | null>(null);
   const [snapGuides, setSnapGuides] = useState<{ x: boolean; y: boolean }>({
     x: false,
     y: false,
   });
+
+  // Precargar proxies remotos en memoria (Blob URL local) para scrubbing instantáneo a 0 ms
+  useEffect(() => {
+    for (const c of clips) {
+      if (c.previewUrl) warmProxyInBackground(c.previewUrl);
+    }
+    for (const v of overlayVideos) {
+      if (v.previewUrl) warmProxyInBackground(v.previewUrl);
+    }
+  }, [clips, overlayVideos]);
+
+  useEffect(() => {
+    return subscribeProxyCache(() => {
+      setCacheVersion((v) => v + 1);
+    });
+  }, []);
+
+  // Listeners persistentes en el <video> principal (montado una sola vez -> 0 fugas, cola de seek limpia)
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    const clearBufferNotice = () => {
+      if (bufferTimerRef.current) {
+        clearTimeout(bufferTimerRef.current);
+        bufferTimerRef.current = null;
+      }
+      setIsBuffering(false);
+    };
+
+    const scheduleBufferNotice = () => {
+      if (bufferTimerRef.current) return;
+      bufferTimerRef.current = setTimeout(() => {
+        setIsBuffering(true);
+      }, 220);
+    };
+
+    const flushPendingSeek = () => {
+      const target = pendingSeekRef.current;
+      if (target === null || video.readyState < 1) return;
+      const maxDur = Number.isFinite(video.duration)
+        ? Math.max(0, video.duration - 0.02)
+        : target;
+      const clamped = Math.max(0, Math.min(maxDur, target));
+      if (Math.abs(video.currentTime - clamped) > 0.03) {
+        try {
+          video.currentTime = clamped;
+        } catch {
+          // ignore if not seekable yet
+        }
+      } else {
+        pendingSeekRef.current = null;
+        clearBufferNotice();
+      }
+    };
+
+    const onLoadedMetadata = () => {
+      flushPendingSeek();
+      const st = useEditorStore.getState();
+      const hit = getClipAtTimelineTime(st.clips, st.currentTime);
+      if (st.isPlaying && hit && !hit.clip.reverse && !video.seeking) {
+        video.play().catch(() => {});
+      }
+    };
+
+    const onSeeked = () => {
+      const target = pendingSeekRef.current;
+      if (target !== null) {
+        const maxDur = Number.isFinite(video.duration)
+          ? Math.max(0, video.duration - 0.02)
+          : target;
+        const clamped = Math.max(0, Math.min(maxDur, target));
+        if (Math.abs(video.currentTime - clamped) > 0.04) {
+          // Llegó una nueva posición mientras se decodificaba el fotograma anterior: saltar a la última
+          video.currentTime = clamped;
+          return;
+        }
+        pendingSeekRef.current = null;
+      }
+      clearBufferNotice();
+      const st = useEditorStore.getState();
+      const hit = getClipAtTimelineTime(st.clips, st.currentTime);
+      if (st.isPlaying && hit && !hit.clip.reverse && video.paused) {
+        video.play().catch(() => {});
+      }
+    };
+
+    const onCanPlay = () => {
+      clearBufferNotice();
+      const st = useEditorStore.getState();
+      const hit = getClipAtTimelineTime(st.clips, st.currentTime);
+      if (st.isPlaying && hit && !hit.clip.reverse && video.paused && !video.seeking) {
+        video.play().catch(() => {});
+      }
+    };
+
+    const onWaiting = () => scheduleBufferNotice();
+    const onSeeking = () => scheduleBufferNotice();
+    const onPlaying = () => clearBufferNotice();
+
+    video.addEventListener("loadedmetadata", onLoadedMetadata);
+    video.addEventListener("seeked", onSeeked);
+    video.addEventListener("canplay", onCanPlay);
+    video.addEventListener("waiting", onWaiting);
+    video.addEventListener("seeking", onSeeking);
+    video.addEventListener("playing", onPlaying);
+
+    return () => {
+      clearBufferNotice();
+      video.removeEventListener("loadedmetadata", onLoadedMetadata);
+      video.removeEventListener("seeked", onSeeked);
+      video.removeEventListener("canplay", onCanPlay);
+      video.removeEventListener("waiting", onWaiting);
+      video.removeEventListener("seeking", onSeeking);
+      video.removeEventListener("playing", onPlaying);
+    };
+  }, []);
 
   const totalDuration = useMemo(
     () =>
@@ -120,58 +252,97 @@ export function VideoPreview() {
     [overlays, currentTime, tracks.T1.hidden]
   );
 
-  // Sincronizar V1
+  // Sincronizar V1 (cola de seek sin abortos + cambio de fuente seguro + soporte Blob cache)
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !activeHit) {
-      if (video && !video.paused) video.pause();
+    if (!video) return;
+
+    if (!activeHit || tracks.V1.hidden) {
+      pendingSeekRef.current = null;
+      if (!video.paused) video.pause();
       return;
     }
 
     const { clip, sourceTime } = activeHit;
-    if (activeUrlRef.current !== clip.previewUrl) {
-      activeUrlRef.current = clip.previewUrl;
-      video.src = clip.previewUrl;
+    const playableUrl = getPlayableUrl(clip.previewUrl);
+
+    // 1. Si cambió el clip o si el proxy remoto ya terminó de cachearse a Blob local
+    const logicalChanged = loadedLogicalUrlRef.current !== clip.previewUrl;
+    const upgradedToBlob =
+      !logicalChanged &&
+      loadedSrcRef.current !== playableUrl &&
+      playableUrl.startsWith("blob:");
+
+    if (logicalChanged || upgradedToBlob) {
+      loadedLogicalUrlRef.current = clip.previewUrl;
+      loadedSrcRef.current = playableUrl;
+      pendingSeekRef.current = sourceTime;
+      video.src = playableUrl;
       video.load();
     }
 
-    const rate = clip.reverse ? 1 : Math.min(4, (clip.speed || 1) * playbackSpeed);
-    video.playbackRate = rate;
+    const rate = clip.reverse ? 1 : Math.min(4, Math.max(0.25, (clip.speed || 1) * playbackSpeed));
+    if (Math.abs(video.playbackRate - rate) > 0.005) {
+      video.playbackRate = rate;
+    }
     video.muted = clip.muted || tracks.V1.muted || masterVolume === 0 || clip.reverse;
     video.volume = Math.min(1, Math.max(0, clip.volume * masterVolume));
 
-    const tolerance = clip.reverse ? 0.04 : isPlaying ? 0.28 : 0.05;
-    if (Math.abs(video.currentTime - sourceTime) > tolerance) {
-      if (video.readyState >= 1) {
-        video.currentTime = sourceTime;
-      } else {
-        const onLoaded = () => {
-          video.currentTime = sourceTime;
-          if (isPlaying && !clip.reverse) video.play().catch(() => {});
-        };
-        video.addEventListener("loadedmetadata", onLoaded, { once: true });
+    // 2. Si el cambio de currentTime vino del propio reloj del <video> reproduciéndose, NO hacer seek
+    if (videoClockDrivenRef.current) {
+      videoClockDrivenRef.current = false;
+      if (isPlaying && !clip.reverse && video.paused && video.readyState >= 2 && !video.seeking) {
+        video.play().catch(() => {});
+      }
+      return;
+    }
+
+    // 3. Scrubbing / salto manual del usuario o cambio de clip
+    const tolerance = isPlaying && !clip.reverse ? 0.35 : 0.025;
+    const diff = Math.abs(video.currentTime - sourceTime);
+
+    if (logicalChanged || upgradedToBlob || diff > tolerance) {
+      const maxDur = Number.isFinite(video.duration)
+        ? Math.max(0, video.duration - 0.02)
+        : sourceTime;
+      const clamped = Math.max(0, Math.min(maxDur, sourceTime));
+      pendingSeekRef.current = clamped;
+
+      // Solo disparar seek si metadata está lista y NO hay otro seek en vuelo
+      // (si video.seeking === true, el listener 'seeked' saltará automáticamente al nuevo pendingSeekRef)
+      if (video.readyState >= 1 && !video.seeking) {
+        try {
+          video.currentTime = clamped;
+        } catch {
+          // esperar loadedmetadata
+        }
       }
     }
 
-    if (isPlaying && !clip.reverse && video.paused) {
-      video.play().catch(() => {});
-    } else if ((!isPlaying || clip.reverse) && !video.paused) {
+    if (isPlaying && !clip.reverse) {
+      if (video.paused && video.readyState >= 2 && !video.seeking) {
+        video.play().catch(() => {});
+      }
+    } else if (!video.paused) {
       video.pause();
     }
-  }, [activeHit, isPlaying, playbackSpeed, tracks.V1.muted, masterVolume]);
+  }, [activeHit, isPlaying, playbackSpeed, tracks.V1.muted, tracks.V1.hidden, masterVolume, cacheVersion]);
 
-  // Sincronizar V2 (B-Roll / Picture-in-Picture)
+  // Sincronizar V2 (B-Roll / Picture-in-Picture) con cola de seek sin thrashing
   useEffect(() => {
     const pip = pipVideoRef.current;
     if (!pip || !activePip) {
+      pendingPipSeekRef.current = null;
       if (pip && !pip.paused) pip.pause();
       return;
     }
 
     const { clip, sourceTime } = activePip;
-    if (activePipUrlRef.current !== clip.previewUrl) {
-      activePipUrlRef.current = clip.previewUrl;
-      pip.src = clip.previewUrl;
+    const playableUrl = getPlayableUrl(clip.previewUrl);
+    if (activePipUrlRef.current !== playableUrl) {
+      activePipUrlRef.current = playableUrl;
+      pendingPipSeekRef.current = sourceTime;
+      pip.src = playableUrl;
       pip.load();
     }
 
@@ -179,14 +350,22 @@ export function VideoPreview() {
     pip.muted = clip.muted || tracks.V2.muted || masterVolume === 0;
     pip.volume = Math.min(1, Math.max(0, clip.volume * masterVolume));
 
-    if (Math.abs(pip.currentTime - sourceTime) > (isPlaying ? 0.28 : 0.06)) {
-      if (pip.readyState >= 1) {
-        pip.currentTime = sourceTime;
+    if (Math.abs(pip.currentTime - sourceTime) > (isPlaying ? 0.35 : 0.05)) {
+      pendingPipSeekRef.current = sourceTime;
+      if (pip.readyState >= 1 && !pip.seeking) {
+        try {
+          pip.currentTime = sourceTime;
+        } catch {
+          // wait metadata
+        }
       }
     }
-    if (isPlaying && pip.paused) pip.play().catch(() => {});
-    else if (!isPlaying && !pip.paused) pip.pause();
-  }, [activePip, isPlaying, playbackSpeed, tracks.V2.muted, masterVolume]);
+    if (isPlaying && pip.paused && pip.readyState >= 2 && !pip.seeking) {
+      pip.play().catch(() => {});
+    } else if (!isPlaying && !pip.paused) {
+      pip.pause();
+    }
+  }, [activePip, isPlaying, playbackSpeed, tracks.V2.muted, masterVolume, cacheVersion]);
 
   // Sincronizar A1 / A2
   useEffect(() => {
@@ -255,7 +434,8 @@ export function VideoPreview() {
     };
   }, []);
 
-  // Reloj maestro
+  // Reloj maestro SINCRONIZADO con el decodificador real del <video>
+  // (el cabezal NUNCA se adelanta si el video está cargando o buscando un fotograma)
   useEffect(() => {
     if (!isPlaying) {
       lastFrameTsRef.current = null;
@@ -264,10 +444,12 @@ export function VideoPreview() {
     let rafId = 0;
     const tick = (ts: number) => {
       if (lastFrameTsRef.current === null) lastFrameTsRef.current = ts;
-      const deltaSec = ((ts - lastFrameTsRef.current) / 1000) * useEditorStore.getState().playbackSpeed;
+      const rawDelta = Math.min(0.1, Math.max(0, (ts - lastFrameTsRef.current) / 1000));
       lastFrameTsRef.current = ts;
 
       const state = useEditorStore.getState();
+      if (!state.isPlaying) return;
+
       const total = getTotalTimelineDuration(
         state.clips,
         state.audioClips,
@@ -275,6 +457,67 @@ export function VideoPreview() {
         state.imageOverlays,
         state.overlayVideos
       );
+
+      const hit = getClipAtTimelineTime(state.clips, state.currentTime);
+      const video = videoRef.current;
+
+      // Modo A: El <video> de V1 manda sobre el reloj para sincronización exacta fotograma a fotograma
+      if (hit && !hit.clip.reverse && !state.tracks.V1.hidden && video) {
+        const sameClipLoaded = loadedLogicalUrlRef.current === hit.clip.previewUrl;
+
+        // Si está cargando metadata, buscando o buffereando -> esperar sin mover el cursor
+        if (
+          !sameClipLoaded ||
+          video.readyState < 2 ||
+          video.seeking ||
+          pendingSeekRef.current !== null
+        ) {
+          if (sameClipLoaded && video.readyState >= 2 && !video.seeking && video.paused) {
+            video.play().catch(() => {});
+          }
+          rafId = requestAnimationFrame(tick);
+          return;
+        }
+
+        if (video.paused) {
+          video.play().catch(() => {});
+          rafId = requestAnimationFrame(tick);
+          return;
+        }
+
+        const realSrc = video.currentTime;
+        const clipEnd = hit.clipStartOnTimeline + hit.clipDuration;
+
+        // ¿Llegó al final del fragmento del clip? Saltar limpiamente al siguiente clip
+        if (realSrc >= hit.clip.sourceEnd - 0.035 || video.ended) {
+          const nextTime = clipEnd + 0.002;
+          if (nextTime >= total - 0.01) {
+            state.setCurrentTime(total);
+            state.setIsPlaying(false);
+            return;
+          }
+          state.setCurrentTime(nextTime);
+          rafId = requestAnimationFrame(tick);
+          return;
+        }
+
+        const realOffset = (realSrc - hit.clip.sourceStart) / (hit.clip.speed || 1);
+        const syncedTimelineTime = Math.max(
+          hit.clipStartOnTimeline,
+          Math.min(clipEnd, hit.clipStartOnTimeline + realOffset)
+        );
+
+        if (Math.abs(syncedTimelineTime - state.currentTime) > 0.004) {
+          videoClockDrivenRef.current = true;
+          state.setCurrentTime(syncedTimelineTime);
+        }
+
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
+
+      // Modo B: Reversa o tramo sin video V1 (solo audio/imagen/texto)
+      const deltaSec = rawDelta * state.playbackSpeed;
       const next = state.currentTime + deltaSec;
       if (next >= total) {
         state.setCurrentTime(total);
@@ -284,6 +527,7 @@ export function VideoPreview() {
       state.setCurrentTime(next);
       rafId = requestAnimationFrame(tick);
     };
+
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
   }, [isPlaying]);
@@ -717,27 +961,43 @@ export function VideoPreview() {
           ref={stageRef}
           className={`relative viea-stage-dark bg-black rounded-lg overflow-hidden border border-zinc-800 shadow-[0_0_45px_rgba(0,0,0,0.85)] flex items-center justify-center select-none ${frameClass}`}
         >
+          {/* Fondo Blur Fill (para videos horizontales en formato 9:16 o 1:1 sin barras negras) */}
+          {activeHit && !tracks.V1.hidden && activeHit.clip.fitMode === "blur-fill" && (
+            <div
+              className="absolute inset-0 scale-110 blur-2xl opacity-75 pointer-events-none bg-center bg-cover"
+              style={{
+                backgroundImage: activeHit.clip.thumbnailUrl
+                  ? `url(${activeHit.clip.thumbnailUrl})`
+                  : "radial-gradient(circle, #1e293b 0%, #09090b 100%)",
+              }}
+            />
+          )}
+
+          {/* Elemento <video> montado permanentemente para evitar pérdida de src/buffer al hacer scrubbing */}
+          <video
+            ref={videoRef}
+            playsInline
+            preload="auto"
+            style={videoStyle}
+            className={
+              activeHit && !tracks.V1.hidden
+                ? `relative z-[1] w-full h-full pointer-events-none ${
+                    activeHit.clip.fitMode === "cover" ? "object-cover" : "object-contain"
+                  }`
+                : "hidden"
+            }
+          />
+
+          {/* Indicador sutil solo si un salto de fotograma remoto tarda >220 ms */}
+          {activeHit && !tracks.V1.hidden && isBuffering && (
+            <div className="viea-keep-white absolute bottom-3 left-1/2 -translate-x-1/2 z-40 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/75 border border-zinc-700/70 text-[10px] text-cyan-200 pointer-events-none">
+              <Loader2 className="w-3 h-3 animate-spin text-cyan-400" />
+              <span>Cargando fotograma...</span>
+            </div>
+          )}
+
           {activeHit && !tracks.V1.hidden ? (
             <>
-              {/* Fondo Blur Fill (para videos horizontales en formato 9:16 o 1:1 sin barras negras) */}
-              {activeHit.clip.fitMode === "blur-fill" && (
-                <div
-                  className="absolute inset-0 scale-110 blur-2xl opacity-75 pointer-events-none bg-center bg-cover"
-                  style={{
-                    backgroundImage: activeHit.clip.thumbnailUrl
-                      ? `url(${activeHit.clip.thumbnailUrl})`
-                      : "radial-gradient(circle, #1e293b 0%, #09090b 100%)",
-                  }}
-                />
-              )}
-              <video
-                ref={videoRef}
-                playsInline
-                style={videoStyle}
-                className={`relative z-[1] w-full h-full pointer-events-none ${
-                  activeHit.clip.fitMode === "cover" ? "object-cover" : "object-contain"
-                }`}
-              />
               {/* Comparador Antes / Después (lado izquierdo = Original sin filtros) */}
               {compareMode && (
                 <>

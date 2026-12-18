@@ -99,6 +99,7 @@ export function Timeline() {
   const headersRef = useRef<HTMLDivElement>(null);
   const [draggedVideoIdx, setDraggedVideoIdx] = useState<number | null>(null);
   const [hoverTrack, setHoverTrack] = useState<string | null>(null);
+  const [isScrubbing, setIsScrubbing] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
 
   useEffect(() => {
@@ -172,13 +173,21 @@ export function Timeline() {
   };
 
   const handleRulerMouseDown = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsScrubbing(true);
     const seek = (clientX: number) => {
       setIsPlaying(false);
       setCurrentTime(clientXToTime(clientX));
     };
     seek(e.clientX);
-    const onMove = (ev: MouseEvent) => seek(ev.clientX);
-    const onUp = () => {
+    const onMove = (ev: MouseEvent) => {
+      ev.preventDefault();
+      seek(ev.clientX);
+    };
+    const onUp = (ev: MouseEvent) => {
+      seek(ev.clientX);
+      setIsScrubbing(false);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
@@ -1215,6 +1224,11 @@ export function Timeline() {
 
             {/* Pista V1: Video */}
             <div
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget && e.button === 0) {
+                  handleRulerMouseDown(e);
+                }
+              }}
               onDragOver={(e) => {
                 e.preventDefault();
                 setHoverTrack("V1");
@@ -1331,12 +1345,23 @@ export function Timeline() {
             {renderAudioTrack("A1")}
             {renderAudioTrack("A2")}
 
-            {/* Cabezal */}
+            {/* Cabezal arrastrable con etiqueta de tiempo precisa */}
             <div
               className="absolute top-0 bottom-0 w-[2px] bg-rose-500 pointer-events-none z-30 shadow-[0_0_8px_rgba(244,63,94,0.8)]"
               style={{ left: `${currentTime * zoom}px` }}
             >
-              <div className="w-3 h-3 -ml-[5px] bg-rose-500 rotate-45 -mt-1.5 rounded-[2px]" />
+              <div
+                onMouseDown={handleRulerMouseDown}
+                className="absolute top-0 -left-[9px] w-[20px] h-7 pointer-events-auto cursor-ew-resize flex items-start justify-center"
+                title="Arrastra el cabezal para explorar fotograma a fotograma"
+              >
+                <div className="w-3.5 h-3.5 bg-rose-500 rotate-45 -mt-1.5 rounded-[2px] border border-white/70 shadow" />
+              </div>
+              {isScrubbing && (
+                <div className="viea-keep-white absolute top-7 -translate-x-1/2 px-1.5 py-0.5 rounded bg-rose-600 text-white font-mono text-[10px] font-bold shadow-lg whitespace-nowrap">
+                  {currentTime.toFixed(2)}s
+                </div>
+              )}
             </div>
           </div>
         </div>

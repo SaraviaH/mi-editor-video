@@ -350,7 +350,7 @@ def web_api():
 
     from drive_client import DriveClient
 
-    api = FastAPI(title="Mi Editor de Video API", version="3.0.2")
+    api = FastAPI(title="Mi Editor de Video API", version="3.0.3")
     api.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -372,7 +372,7 @@ def web_api():
 
     @api.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"ok": True, "service": APP_NAME, "version": "3.0.2"}
+        return {"ok": True, "service": APP_NAME, "version": "3.0.3"}
 
     @api.get("/api/drive/files", dependencies=[Depends(verify_secret)])
     def list_drive_files() -> dict[str, Any]:
@@ -524,7 +524,6 @@ def web_api():
 
     @api.get("/api/proxy-stream/{proxy_file_id}", dependencies=[Depends(verify_secret)])
     def stream_proxy(proxy_file_id: str, request: Request):
-        proxy_volume.reload()
         cache_dir = Path("/cache/proxies")
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_path = cache_dir / f"{proxy_file_id}.mp4"
@@ -532,14 +531,22 @@ def web_api():
         alt_mp3 = cache_dir / f"{proxy_file_id}.mp3"
         media_type = "video/mp4"
 
-        if alt_mp3.exists():
-            cache_path = alt_mp3
-            media_type = "audio/mpeg"
-        elif alt_bin.exists():
-            cache_path = alt_bin
-            media_type = "image/png"
+        def _resolve_existing() -> tuple[Path, str, bool]:
+            if alt_mp3.exists():
+                return alt_mp3, "audio/mpeg", True
+            if alt_bin.exists():
+                return alt_bin, "image/png", True
+            if cache_path.exists():
+                return cache_path, "video/mp4", True
+            return cache_path, "video/mp4", False
 
-        if not cache_path.exists():
+        cache_path, media_type, found = _resolve_existing()
+        if not found:
+            # Solo recargar el volumen remoto cuando el archivo no está aún en disco local
+            proxy_volume.reload()
+            cache_path, media_type, found = _resolve_existing()
+
+        if not found:
             drive = DriveClient()
             meta = (
                 drive.service.files()
@@ -560,36 +567,44 @@ def web_api():
         range_header = request.headers.get("range")
         start = 0
         end = file_size - 1
+        is_partial = False
 
         if range_header and range_header.startswith("bytes="):
+            is_partial = True
             byte_range = range_header.replace("bytes=", "").split("-")
             if byte_range[0]:
-                start = int(byte_range[0])
+                start = max(0, min(file_size - 1, int(byte_range[0])))
             if len(byte_range) > 1 and byte_range[1]:
                 end = min(int(byte_range[1]), file_size - 1)
+            if end < start:
+                end = file_size - 1
 
-        chunk_len = end - start + 1
+        chunk_len = max(0, end - start + 1)
 
         def iter_file():
             with open(cache_path, "rb") as f:
                 f.seek(start)
                 remaining = chunk_len
                 while remaining > 0:
-                    data = f.read(min(256 * 1024, remaining))
+                    data = f.read(min(512 * 1024, remaining))
                     if not data:
                         break
                     remaining -= len(data)
                     yield data
 
         headers = {
-            "Content-Range": f"bytes {start}-{end}/{file_size}",
             "Accept-Ranges": "bytes",
             "Content-Length": str(chunk_len),
             "Cache-Control": "public, max-age=86400",
         }
-        status_code = 206 if range_header else 200
+        if is_partial:
+            headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+
         return StreamingResponse(
-            iter_file(), status_code=status_code, media_type=media_type, headers=headers
+            iter_file(),
+            status_code=206 if is_partial else 200,
+            media_type=media_type,
+            headers=headers,
         )
 
     @api.get("/api/projects", dependencies=[Depends(verify_secret)])
