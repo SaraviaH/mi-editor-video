@@ -3,6 +3,7 @@ import {
   AudioLines,
   Bookmark,
   Copy,
+  Crop,
   Eye,
   EyeOff,
   Film,
@@ -12,8 +13,10 @@ import {
   Maximize2,
   MousePointer2,
   Music,
+  Plus,
   Rewind,
   Scissors,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Type,
@@ -32,6 +35,18 @@ import {
 } from "../store/useEditorStore";
 import { AudioTrackId } from "../types/editor";
 import { importMediaFileWithPersistence } from "../utils/cloudSync";
+import {
+  ensureFilmstrip,
+  ensureRealWaveform,
+  getCachedFilmstrip,
+  getCachedWaveform,
+  selectClipFrames,
+  sliceWaveformForClip,
+  subscribeFilmstrips,
+  subscribeWaveforms,
+} from "../utils/mediaPreviews";
+import { VideoCropModal } from "./VideoCropModal";
+import { AudioEditorModal } from "./AudioEditorModal";
 
 interface ContextMenuState {
   x: number;
@@ -101,6 +116,34 @@ export function Timeline() {
   const [hoverTrack, setHoverTrack] = useState<string | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [cropModalClipId, setCropModalClipId] = useState<string | null>(null);
+  const [audioModalClipId, setAudioModalClipId] = useState<string | null>(null);
+  const [, setPreviewTick] = useState(0);
+
+  useEffect(() => {
+    const unsubF = subscribeFilmstrips(() => setPreviewTick((n) => n + 1));
+    const unsubW = subscribeWaveforms(() => setPreviewTick((n) => n + 1));
+    return () => {
+      unsubF();
+      unsubW();
+    };
+  }, []);
+
+  // Extrae tiras reales de fotogramas para V1/V2 y formas de onda reales para A1/A2 (en cola secuencial)
+  useEffect(() => {
+    for (const c of clips) {
+      if (c.sourceId && c.previewUrl) ensureFilmstrip(c.sourceId, c.previewUrl, 10);
+    }
+    for (const v of overlayVideos) {
+      if (v.sourceId && v.previewUrl) ensureFilmstrip(v.sourceId, v.previewUrl, 8);
+    }
+  }, [clips, overlayVideos]);
+
+  useEffect(() => {
+    for (const a of audioClips) {
+      if (a.sourceId && a.previewUrl) ensureRealWaveform(a.sourceId, a.previewUrl, 220);
+    }
+  }, [audioClips]);
 
   useEffect(() => {
     const close = () => setCtxMenu(null);
@@ -200,15 +243,29 @@ export function Timeline() {
     clipId: string,
     edge: "start" | "end",
     initialVal: number,
-    speed: number
+    speed: number,
+    clipTimelineStart: number,
+    otherEdgeVal: number,
+    sourceDuration: number
   ) => {
     e.stopPropagation();
     if (tracks.V1.locked) return;
+    setIsPlaying(false);
+    selectClip(clipId);
     const startX = e.clientX;
+    const spd = speed || 1;
     const onMove = (ev: MouseEvent) => {
-      const deltaSrc = ((ev.clientX - startX) / zoom) * (speed || 1);
-      if (edge === "start") updateClip(clipId, { sourceStart: initialVal + deltaSrc });
-      else updateClip(clipId, { sourceEnd: initialVal + deltaSrc });
+      const deltaSrc = ((ev.clientX - startX) / zoom) * spd;
+      if (edge === "start") {
+        const nextStart = Math.max(0, Math.min(otherEdgeVal - 0.15, initialVal + deltaSrc));
+        updateClip(clipId, { sourceStart: nextStart });
+        setCurrentTime(clipTimelineStart + 0.01);
+      } else {
+        const nextEnd = Math.max(otherEdgeVal + 0.15, Math.min(sourceDuration, initialVal + deltaSrc));
+        updateClip(clipId, { sourceEnd: nextEnd });
+        const nextDur = Math.max(0.1, (nextEnd - otherEdgeVal) / spd);
+        setCurrentTime(Math.max(clipTimelineStart, clipTimelineStart + nextDur - 0.03));
+      }
     };
     const onUp = () => {
       window.removeEventListener("mousemove", onMove);
@@ -487,6 +544,8 @@ export function Timeline() {
   };
 
   const selectedVideoClip = clips.find((c) => c.id === selectedClipId) || null;
+  const cropModalClip = clips.find((c) => c.id === cropModalClipId) || null;
+  const audioModalClip = audioClips.find((a) => a.id === audioModalClipId) || null;
   const hasAnySelection = Boolean(
     selectedClipId ||
       selectedVideoOverlayId ||
@@ -503,6 +562,7 @@ export function Timeline() {
     const trackClips = audioClips.filter((a) => a.track === trackId);
     const isMuted = tracks[trackId].muted;
     const isLocked = tracks[trackId].locked;
+    const isMusic = trackId === "A1";
 
     return (
       <div
@@ -512,23 +572,34 @@ export function Timeline() {
         }}
         onDragLeave={() => setHoverTrack(null)}
         onDrop={(e) => handleTrackDrop(e, trackId)}
-        className={`h-10 border-b border-zinc-800/70 relative transition ${
+        className={`h-12 border-b border-zinc-800/70 relative transition ${
           hoverTrack === trackId
             ? "bg-emerald-500/10 ring-1 ring-inset ring-emerald-400/50"
-            : "bg-[#0b0e0d]"
+            : isMusic
+              ? "bg-[#09100d]"
+              : "bg-[#090f12]"
         } ${isMuted ? "opacity-45" : ""}`}
       >
         {trackClips.length === 0 && (
           <div className="absolute inset-0 flex items-center pl-4 text-[10px] text-zinc-700 pointer-events-none">
-            Arrastra aquí música o audios ({trackId === "A1" ? "Música" : "Voz / SFX"})
+            Arrastra aquí música o audios ({isMusic ? "Música" : "Voz / SFX"})
           </div>
         )}
 
         {trackClips.map((aclip) => {
           const dur = getAudioClipDuration(aclip);
           const left = aclip.timelineStart * zoom;
-          const width = Math.max(26, dur * zoom);
+          const width = Math.max(32, dur * zoom);
           const selected = aclip.id === selectedAudioId;
+          const fullPeaks = getCachedWaveform(aclip.sourceId) || aclip.waveform || [];
+          const barCount = Math.max(16, Math.min(120, Math.round(width / 3.8)));
+          const bars = sliceWaveformForClip(
+            fullPeaks,
+            aclip.sourceStart,
+            aclip.sourceEnd,
+            aclip.sourceDuration,
+            barCount
+          );
 
           return (
             <div
@@ -536,6 +607,11 @@ export function Timeline() {
               onMouseDown={(e) =>
                 startAudioMove(e, aclip.id, trackId, aclip.timelineStart)
               }
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                selectAudio(aclip.id);
+                setAudioModalClipId(aclip.id);
+              }}
               onContextMenu={(e) => {
                 e.preventDefault();
                 selectAudio(aclip.id);
@@ -547,7 +623,7 @@ export function Timeline() {
                   atTime: clientXToTime(e.clientX),
                 });
               }}
-              className={`absolute top-1 bottom-1 rounded-md border overflow-hidden select-none transition ${
+              className={`group absolute top-1 bottom-1 rounded-md border overflow-hidden select-none transition ${
                 activeTool === "razor"
                   ? "cursor-crosshair"
                   : isLocked
@@ -555,20 +631,32 @@ export function Timeline() {
                     : "cursor-grab active:cursor-grabbing"
               } ${
                 selected
-                  ? "bg-emerald-700/75 border-white ring-1 ring-white"
-                  : "bg-emerald-800/55 border-emerald-500/60 hover:bg-emerald-700/60"
+                  ? isMusic
+                    ? "bg-emerald-950/90 border-white ring-1 ring-white z-10"
+                    : "bg-teal-950/90 border-white ring-1 ring-white z-10"
+                  : isMusic
+                    ? "bg-emerald-950/75 border-emerald-500/60 hover:border-emerald-400"
+                    : "bg-teal-950/75 border-teal-500/60 hover:border-teal-400"
               }`}
               style={{ left: `${left}px`, width: `${width}px` }}
+              title={`${aclip.name} (${dur.toFixed(1)}s) — Doble clic o «Editar» para abrir el editor de onda`}
             >
-              <div className="absolute inset-0 flex items-center gap-[1px] px-1 opacity-55 pointer-events-none">
-                {(aclip.waveform || []).slice(0, 64).map((p, idx) => (
-                  <div
-                    key={idx}
-                    className="flex-1 bg-emerald-300 rounded-full"
-                    style={{ height: `${Math.max(10, Math.round(p * 82))}%` }}
-                  />
-                ))}
+              {/* Línea central + forma de onda real recortada al fragmento */}
+              <div className="absolute inset-x-1 top-3.5 bottom-1 pointer-events-none flex items-center">
+                <div className="absolute inset-x-0 top-1/2 h-[1px] bg-white/10" />
+                <div className="w-full h-full flex items-center gap-[1px]">
+                  {bars.map((p, idx) => (
+                    <div
+                      key={idx}
+                      className={`flex-1 rounded-full ${
+                        isMusic ? "bg-emerald-400/85" : "bg-teal-300/85"
+                      }`}
+                      style={{ height: `${Math.max(12, Math.round(p * 94))}%` }}
+                    />
+                  ))}
+                </div>
               </div>
+
               <div
                 onMouseDown={(e) =>
                   startAudioTrim(
@@ -580,7 +668,7 @@ export function Timeline() {
                     aclip.timelineStart
                   )
                 }
-                className="absolute left-0 top-0 bottom-0 w-2 bg-white/20 hover:bg-white/60 cursor-ew-resize z-10"
+                className="absolute left-0 top-0 bottom-0 w-2 bg-white/20 hover:bg-white/70 cursor-ew-resize z-20"
               />
               <div
                 onMouseDown={(e) =>
@@ -593,14 +681,35 @@ export function Timeline() {
                     aclip.timelineStart
                   )
                 }
-                className="absolute right-0 top-0 bottom-0 w-2 bg-white/20 hover:bg-white/60 cursor-ew-resize z-10"
+                className="absolute right-0 top-0 bottom-0 w-2 bg-white/20 hover:bg-white/70 cursor-ew-resize z-20"
               />
-              <div className="relative z-10 px-2 py-0.5 flex items-center justify-between text-[10px] font-medium text-emerald-50 drop-shadow">
-                <span className="truncate inline-flex items-center gap-1">
-                  <Music className="w-2.5 h-2.5 shrink-0" />
-                  {aclip.name}
+
+              <div className="relative z-10 px-2 pt-0.5 flex items-center justify-between gap-1 text-[10px] font-medium text-emerald-50 bg-gradient-to-b from-black/65 to-transparent">
+                <span className="truncate inline-flex items-center gap-1 drop-shadow">
+                  <Music className="w-2.5 h-2.5 shrink-0 text-emerald-300" />
+                  <span className="truncate">{aclip.name}</span>
+                  <span className="text-[9px] font-mono text-emerald-200/80 shrink-0">
+                    {dur.toFixed(1)}s
+                  </span>
                 </span>
-                {aclip.muted && <VolumeX className="w-3 h-3 shrink-0" />}
+                <div className="flex items-center gap-1 shrink-0">
+                  {aclip.muted && <VolumeX className="w-2.5 h-2.5 text-rose-300" />}
+                  {width >= 78 && (
+                    <button
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        selectAudio(aclip.id);
+                        setAudioModalClipId(aclip.id);
+                      }}
+                      className="viea-keep-white inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-emerald-500/85 hover:bg-emerald-400 text-zinc-950 font-bold text-[9px] shadow cursor-pointer"
+                      title="Abrir panel independiente para escuchar y recortar este audio"
+                    >
+                      <SlidersHorizontal className="w-2.5 h-2.5" />
+                      Editar
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           );
@@ -610,7 +719,7 @@ export function Timeline() {
   };
 
   return (
-    <section className="h-[344px] border-t border-zinc-800 bg-[#0b0b0e] flex flex-col shrink-0 select-none relative">
+    <section className="h-[382px] border-t border-zinc-800 bg-[#0b0b0e] flex flex-col shrink-0 select-none relative">
       {/* NUEVA BARRA DE HERRAMIENTAS: Botones cuadrados/rectangulares con ICONO + NOMBRE SIEMPRE VISIBLE organizados en 4 grupos */}
       <div className="min-h-[60px] border-b border-zinc-800/90 px-3 py-1.5 flex items-center justify-between gap-3 bg-[#0e0e13] overflow-x-auto shrink-0">
         <div className="flex items-center gap-2.5 shrink-0">
@@ -653,6 +762,41 @@ export function Timeline() {
             >
               <Scissors className="w-3.5 h-3.5 text-cyan-400" />
               <span className="text-[10px] font-medium leading-none">Dividir</span>
+            </button>
+
+            <button
+              onClick={() => {
+                const targetId = selectedClipId || clips[0]?.id;
+                if (targetId) {
+                  selectClip(targetId);
+                  setCropModalClipId(targetId);
+                }
+              }}
+              disabled={clips.length === 0}
+              className="min-w-[74px] h-[44px] px-2.5 rounded-lg flex flex-col items-center justify-center gap-1 bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/45 text-cyan-200 transition cursor-pointer disabled:opacity-30"
+              title="Recorte visual de encuadre y tiempo (+): dibuja con el mouse el área del video a conservar"
+            >
+              <span className="inline-flex items-center gap-0.5">
+                <Plus className="w-3 h-3 text-cyan-300" />
+                <Crop className="w-3.5 h-3.5 text-cyan-300" />
+              </span>
+              <span className="text-[10px] font-semibold leading-none">+ Recorte</span>
+            </button>
+
+            <button
+              onClick={() => {
+                const targetId = selectedAudioId || audioClips[0]?.id;
+                if (targetId) {
+                  selectAudio(targetId);
+                  setAudioModalClipId(targetId);
+                }
+              }}
+              disabled={audioClips.length === 0}
+              className="min-w-[76px] h-[44px] px-2.5 rounded-lg flex flex-col items-center justify-center gap-1 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/45 text-emerald-200 transition cursor-pointer disabled:opacity-30"
+              title="Abrir panel independiente para ver la onda, escuchar y recortar el audio"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-emerald-300" />
+              <span className="text-[10px] font-semibold leading-none">Editar Audio</span>
             </button>
 
             <button
@@ -825,7 +969,7 @@ export function Timeline() {
             </div>
           </div>
 
-          <div className="h-8 border-b border-zinc-800/70 px-2.5 flex items-center justify-between shrink-0">
+          <div className="h-10 border-b border-zinc-800/70 px-2.5 flex items-center justify-between shrink-0">
             <span className="font-semibold text-fuchsia-400/90">I1 · Imagen</span>
             <div className="flex items-center gap-0.5">
               <button
@@ -851,7 +995,7 @@ export function Timeline() {
             </div>
           </div>
 
-          <div className="h-10 border-b border-zinc-800/70 px-2.5 flex items-center justify-between shrink-0">
+          <div className="h-11 border-b border-zinc-800/70 px-2.5 flex items-center justify-between shrink-0">
             <span className="font-semibold text-indigo-400/95">V2 · B-Roll</span>
             <div className="flex items-center gap-0.5">
               <button
@@ -887,7 +1031,7 @@ export function Timeline() {
             </div>
           </div>
 
-          <div className="h-12 border-b border-zinc-800/70 px-2.5 flex items-center justify-between shrink-0">
+          <div className="h-14 border-b border-zinc-800/70 px-2.5 flex items-center justify-between shrink-0">
             <span className="font-semibold text-cyan-400/90">V1 · Video</span>
             <div className="flex items-center gap-0.5">
               <button
@@ -923,7 +1067,7 @@ export function Timeline() {
             </div>
           </div>
 
-          <div className="h-10 border-b border-zinc-800/70 px-2.5 flex items-center justify-between shrink-0">
+          <div className="h-12 border-b border-zinc-800/70 px-2.5 flex items-center justify-between shrink-0">
             <span className="font-semibold text-emerald-400/90">A1 · Música</span>
             <div className="flex items-center gap-0.5">
               <button
@@ -949,7 +1093,7 @@ export function Timeline() {
             </div>
           </div>
 
-          <div className="h-10 border-b border-zinc-800/70 px-2.5 flex items-center justify-between shrink-0">
+          <div className="h-12 border-b border-zinc-800/70 px-2.5 flex items-center justify-between shrink-0">
             <span className="font-semibold text-teal-400/90">A2 · Voz/SFX</span>
             <div className="flex items-center gap-0.5">
               <button
@@ -1069,7 +1213,7 @@ export function Timeline() {
               })}
             </div>
 
-            {/* Pista I1: Imágenes / Logos */}
+            {/* Pista I1: Imágenes / Logos con miniatura real */}
             <div
               onDragOver={(e) => {
                 e.preventDefault();
@@ -1077,7 +1221,7 @@ export function Timeline() {
               }}
               onDragLeave={() => setHoverTrack(null)}
               onDrop={(e) => handleTrackDrop(e, "I1")}
-              className={`h-8 border-b border-zinc-800/70 relative transition ${
+              className={`h-10 border-b border-zinc-800/70 relative transition ${
                 hoverTrack === "I1"
                   ? "bg-fuchsia-500/15 ring-1 ring-inset ring-fuchsia-400/50"
                   : "bg-[#100c14]"
@@ -1090,7 +1234,7 @@ export function Timeline() {
               )}
               {imageOverlays.map((img) => {
                 const left = img.startTime * zoom;
-                const width = Math.max(28, (img.endTime - img.startTime) * zoom);
+                const width = Math.max(36, (img.endTime - img.startTime) * zoom);
                 const selected = img.id === selectedImageId;
                 return (
                   <div
@@ -1107,29 +1251,46 @@ export function Timeline() {
                         atTime: clientXToTime(e.clientX),
                       });
                     }}
-                    className={`absolute top-1 bottom-1 rounded-md px-2 flex items-center gap-1.5 text-[11px] font-medium truncate border transition cursor-grab active:cursor-grabbing ${
+                    className={`absolute top-1 bottom-1 rounded-md px-1.5 flex items-center gap-1.5 text-[10px] font-medium overflow-hidden border transition cursor-grab active:cursor-grabbing ${
                       selected
-                        ? "bg-fuchsia-600/55 border-white text-white ring-1 ring-white"
-                        : "bg-fuchsia-700/35 border-fuchsia-500/50 text-fuchsia-100 hover:bg-fuchsia-600/45"
+                        ? "bg-fuchsia-950/90 border-white text-white ring-1 ring-white z-10"
+                        : "bg-fuchsia-950/65 border-fuchsia-500/55 text-fuchsia-100 hover:bg-fuchsia-900/70"
                     }`}
                     style={{ left: `${left}px`, width: `${width}px` }}
+                    title={`${img.name} (${(img.endTime - img.startTime).toFixed(1)}s)`}
                   >
                     <div
                       onMouseDown={(e) => startImageTrim(e, img.id, "start", img.startTime)}
-                      className="absolute left-0 top-0 bottom-0 w-1.5 bg-white/25 hover:bg-white/70 cursor-ew-resize"
+                      className="absolute left-0 top-0 bottom-0 w-1.5 bg-white/25 hover:bg-white/75 cursor-ew-resize z-20"
                     />
-                    <ImageIcon className="w-3 h-3 shrink-0" />
-                    <span className="truncate">{img.name}</span>
+                    {img.previewUrl ? (
+                      <img
+                        src={img.previewUrl}
+                        alt={img.name}
+                        draggable={false}
+                        className="w-7 h-7 rounded object-cover shrink-0 border border-white/30 bg-black/50"
+                      />
+                    ) : (
+                      <ImageIcon className="w-3.5 h-3.5 shrink-0 text-fuchsia-300" />
+                    )}
+                    {width >= 64 && (
+                      <div className="min-w-0 flex flex-col leading-tight">
+                        <span className="truncate font-semibold">{img.name}</span>
+                        <span className="text-[9px] font-mono text-fuchsia-200/75">
+                          {(img.endTime - img.startTime).toFixed(1)}s
+                        </span>
+                      </div>
+                    )}
                     <div
                       onMouseDown={(e) => startImageTrim(e, img.id, "end", img.endTime)}
-                      className="absolute right-0 top-0 bottom-0 w-1.5 bg-white/25 hover:bg-white/70 cursor-ew-resize"
+                      className="absolute right-0 top-0 bottom-0 w-1.5 bg-white/25 hover:bg-white/75 cursor-ew-resize z-20"
                     />
                   </div>
                 );
               })}
             </div>
 
-            {/* Pista V2: Video superpuesto (B-Roll / PiP / Chroma Key) */}
+            {/* Pista V2: Video superpuesto (B-Roll / PiP / Chroma Key) con tira de fotogramas */}
             <div
               onDragOver={(e) => {
                 e.preventDefault();
@@ -1137,7 +1298,7 @@ export function Timeline() {
               }}
               onDragLeave={() => setHoverTrack(null)}
               onDrop={(e) => handleTrackDrop(e, "V2")}
-              className={`h-10 border-b border-zinc-800/70 relative transition ${
+              className={`h-11 border-b border-zinc-800/70 relative transition ${
                 hoverTrack === "V2"
                   ? "bg-indigo-500/15 ring-1 ring-inset ring-indigo-400/60"
                   : "bg-[#0d0c16]"
@@ -1151,8 +1312,14 @@ export function Timeline() {
               {overlayVideos.map((pip) => {
                 const dur = getVideoOverlayDuration(pip);
                 const left = pip.timelineStart * zoom;
-                const width = Math.max(30, dur * zoom);
+                const width = Math.max(36, dur * zoom);
                 const selected = pip.id === selectedVideoOverlayId;
+                const pipFrames = selectClipFrames(
+                  getCachedFilmstrip(pip.sourceId),
+                  pip.sourceStart,
+                  pip.sourceEnd,
+                  Math.max(2, Math.min(10, Math.ceil(width / 54)))
+                );
                 return (
                   <div
                     key={pip.id}
@@ -1174,11 +1341,25 @@ export function Timeline() {
                         : "cursor-grab active:cursor-grabbing"
                     } ${
                       selected
-                        ? "bg-indigo-600/75 border-white text-white ring-1 ring-white z-10"
-                        : "bg-indigo-800/50 border-indigo-400/60 text-indigo-100 hover:bg-indigo-700/60"
+                        ? "bg-indigo-950 border-white text-white ring-1 ring-white z-10"
+                        : "bg-indigo-950/85 border-indigo-400/65 text-indigo-100 hover:border-indigo-300"
                     }`}
                     style={{ left: `${left}px`, width: `${width}px` }}
                   >
+                    {pipFrames.length > 0 && (
+                      <div className="absolute inset-0 flex overflow-hidden pointer-events-none">
+                        {pipFrames.map((f, i) => (
+                          <img
+                            key={i}
+                            src={f.dataUrl}
+                            alt=""
+                            draggable={false}
+                            className="h-full flex-1 min-w-0 object-cover border-r border-black/35 last:border-r-0"
+                          />
+                        ))}
+                        <div className="absolute inset-0 bg-gradient-to-b from-black/70 via-black/15 to-black/60" />
+                      </div>
+                    )}
                     <div
                       onMouseDown={(e) =>
                         startPipTrim(
@@ -1189,20 +1370,20 @@ export function Timeline() {
                           pip.timelineStart
                         )
                       }
-                      className="absolute left-0 top-0 bottom-0 w-1.5 bg-white/25 hover:bg-white/75 cursor-ew-resize z-10"
+                      className="absolute left-0 top-0 bottom-0 w-1.5 bg-white/25 hover:bg-white/75 cursor-ew-resize z-20"
                     />
-                    <span className="truncate inline-flex items-center gap-1 relative z-10">
+                    <span className="truncate inline-flex items-center gap-1 relative z-10 drop-shadow">
                       <Film className="w-3 h-3 shrink-0 text-indigo-300" />
                       {pip.name}
                     </span>
                     <span className="inline-flex items-center gap-1 shrink-0 relative z-10">
                       {pip.chromaKey && (
-                        <span className="px-1 py-0.2 rounded bg-emerald-500/30 border border-emerald-400/50 text-[8px] text-emerald-200 font-bold">
+                        <span className="px-1 py-0.2 rounded bg-emerald-500/80 border border-emerald-300/60 text-[8px] text-zinc-950 font-bold">
                           CK
                         </span>
                       )}
                       {(pip.muted || tracks.V2.muted) && (
-                        <VolumeX className="w-2.5 h-2.5 text-zinc-300" />
+                        <VolumeX className="w-2.5 h-2.5 text-zinc-200" />
                       )}
                     </span>
                     <div
@@ -1215,14 +1396,14 @@ export function Timeline() {
                           pip.timelineStart
                         )
                       }
-                      className="absolute right-0 top-0 bottom-0 w-1.5 bg-white/25 hover:bg-white/75 cursor-ew-resize z-10"
+                      className="absolute right-0 top-0 bottom-0 w-1.5 bg-white/25 hover:bg-white/75 cursor-ew-resize z-20"
                     />
                   </div>
                 );
               })}
             </div>
 
-            {/* Pista V1: Video */}
+            {/* Pista V1: Video principal con tira real de fotogramas */}
             <div
               onMouseDown={(e) => {
                 if (e.target === e.currentTarget && e.button === 0) {
@@ -1235,7 +1416,7 @@ export function Timeline() {
               }}
               onDragLeave={() => setHoverTrack(null)}
               onDrop={(e) => handleTrackDrop(e, "V1")}
-              className={`h-12 border-b border-zinc-800/70 relative transition ${
+              className={`h-14 border-b border-zinc-800/70 relative transition ${
                 hoverTrack === "V1"
                   ? "bg-cyan-500/10 ring-1 ring-inset ring-cyan-400/50"
                   : "bg-[#0d1014]"
@@ -1249,8 +1430,21 @@ export function Timeline() {
 
               {positionedClips.map(({ clip, index, start, duration }) => {
                 const left = start * zoom;
-                const width = Math.max(28, duration * zoom);
+                const width = Math.max(32, duration * zoom);
                 const selected = clip.id === selectedClipId;
+                const frameCount = Math.max(2, Math.min(12, Math.ceil(width / 58)));
+                const frames = selectClipFrames(
+                  getCachedFilmstrip(clip.sourceId),
+                  clip.sourceStart,
+                  clip.sourceEnd,
+                  frameCount
+                );
+                const hasCrop =
+                  clip.cropTop > 0 ||
+                  clip.cropBottom > 0 ||
+                  clip.cropLeft > 0 ||
+                  clip.cropRight > 0;
+
                 return (
                   <div
                     key={clip.id}
@@ -1293,44 +1487,112 @@ export function Timeline() {
                         atTime: clientXToTime(e.clientX),
                       });
                     }}
-                    className={`absolute top-1 bottom-1 rounded-lg border bg-gradient-to-b overflow-hidden flex flex-col justify-between px-2.5 py-1 transition ${
+                    className={`group absolute top-1 bottom-1 rounded-lg border bg-gradient-to-b overflow-hidden flex flex-col justify-between px-2 py-0.5 transition ${
                       clip.color
                     } ${
                       activeTool === "razor"
                         ? "cursor-crosshair"
                         : "cursor-grab active:cursor-grabbing"
-                    } ${selected ? "ring-2 ring-white border-white z-10" : "opacity-92 hover:opacity-100"}`}
+                    } ${selected ? "ring-2 ring-white border-white z-10" : "opacity-95 hover:opacity-100"}`}
                     style={{ left: `${left}px`, width: `${width}px` }}
                   >
-                    {clip.thumbnailUrl && (
+                    {/* Tira de fotogramas reales distribuidos a lo largo del clip */}
+                    {frames.length > 0 ? (
+                      <div className="absolute inset-0 flex overflow-hidden pointer-events-none bg-black">
+                        {frames.map((frame, fIdx) => (
+                          <img
+                            key={fIdx}
+                            src={frame.dataUrl}
+                            alt=""
+                            draggable={false}
+                            className="h-full flex-1 min-w-0 object-cover border-r border-black/40 last:border-r-0"
+                          />
+                        ))}
+                        <div className="absolute inset-0 bg-gradient-to-b from-black/75 via-black/10 to-black/75" />
+                      </div>
+                    ) : clip.thumbnailUrl ? (
                       <div
-                        className="absolute inset-0 opacity-25 bg-repeat-x bg-center pointer-events-none"
+                        className="absolute inset-0 opacity-45 bg-repeat-x bg-center pointer-events-none"
                         style={{
                           backgroundImage: `url(${clip.thumbnailUrl})`,
                           backgroundSize: "auto 100%",
                         }}
                       />
-                    )}
+                    ) : null}
+
+                    {/* Franja superior de color para distinguir fácilmente clips adyacentes */}
                     <div
-                      onMouseDown={(e) =>
-                        startVideoTrim(e, clip.id, "start", clip.sourceStart, clip.speed)
-                      }
-                      className="absolute left-0 top-0 bottom-0 w-2 bg-white/25 hover:bg-white/75 cursor-ew-resize z-20"
-                    />
-                    <div
-                      onMouseDown={(e) =>
-                        startVideoTrim(e, clip.id, "end", clip.sourceEnd, clip.speed)
-                      }
-                      className="absolute right-0 top-0 bottom-0 w-2 bg-white/25 hover:bg-white/75 cursor-ew-resize z-20"
+                      className={`absolute top-0 inset-x-0 h-[3px] bg-gradient-to-r ${clip.color} pointer-events-none z-10`}
                     />
 
-                    <p className="relative z-10 text-[11px] font-semibold text-white truncate drop-shadow pr-1">
-                      {clip.name}
-                    </p>
-                    <div className="relative z-10 flex items-center gap-1.5 text-[10px] text-white/90 font-mono drop-shadow">
-                      <span>{duration.toFixed(1)}s</span>
+                    <div
+                      onMouseDown={(e) =>
+                        startVideoTrim(
+                          e,
+                          clip.id,
+                          "start",
+                          clip.sourceStart,
+                          clip.speed,
+                          start,
+                          clip.sourceEnd,
+                          clip.sourceDuration
+                        )
+                      }
+                      className="absolute left-0 top-0 bottom-0 w-2 bg-white/25 hover:bg-white/80 cursor-ew-resize z-20"
+                    />
+                    <div
+                      onMouseDown={(e) =>
+                        startVideoTrim(
+                          e,
+                          clip.id,
+                          "end",
+                          clip.sourceEnd,
+                          clip.speed,
+                          start,
+                          clip.sourceStart,
+                          clip.sourceDuration
+                        )
+                      }
+                      className="absolute right-0 top-0 bottom-0 w-2 bg-white/25 hover:bg-white/80 cursor-ew-resize z-20"
+                    />
+
+                    <div className="relative z-10 flex items-center justify-between gap-1 pt-0.5">
+                      <p className="viea-keep-white text-[10px] font-semibold text-white truncate drop-shadow">
+                        {clip.name}
+                      </p>
+                      {width >= 76 && (
+                        <button
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            selectClip(clip.id);
+                            setCropModalClipId(clip.id);
+                          }}
+                          className={`viea-keep-white inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[9px] font-bold shadow transition cursor-pointer shrink-0 ${
+                            selected
+                              ? "bg-cyan-400 hover:bg-cyan-300 text-zinc-950"
+                              : "bg-black/65 hover:bg-cyan-400 text-white hover:text-zinc-950 opacity-0 group-hover:opacity-100"
+                          }`}
+                          title="Abrir recorte visual de encuadre y tiempo (+)"
+                        >
+                          <Plus className="w-2.5 h-2.5" />
+                          <Crop className="w-2.5 h-2.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="relative z-10 viea-keep-white flex items-center gap-1.5 text-[9.5px] text-white/95 font-mono drop-shadow pb-0.5">
+                      <span className="bg-black/55 px-1 rounded">{duration.toFixed(1)}s</span>
                       {clip.speed !== 1 && (
-                        <span className="bg-black/40 px-1 rounded">{clip.speed}x</span>
+                        <span className="bg-black/55 px-1 rounded">{clip.speed}x</span>
+                      )}
+                      {hasCrop && (
+                        <span
+                          className="bg-cyan-500/80 text-zinc-950 font-bold px-1 rounded text-[8.5px]"
+                          title="Recorte de encuadre activo"
+                        >
+                          CROP
+                        </span>
                       )}
                       {clip.transitionIn !== "none" && (
                         <Sparkles className="w-3 h-3 text-amber-300" />
@@ -1387,6 +1649,12 @@ export function Timeline() {
           {ctxMenu.kind === "video" && (
             <>
               <button
+                onClick={() => setCropModalClipId(ctxMenu.id)}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-cyan-300 hover:bg-zinc-800 cursor-pointer font-medium"
+              >
+                <Crop className="w-3.5 h-3.5" /> Recorte visual (+)
+              </button>
+              <button
                 onClick={() => extractAudioFromClip(ctxMenu.id)}
                 className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-emerald-300 hover:bg-zinc-800 cursor-pointer"
               >
@@ -1421,12 +1689,20 @@ export function Timeline() {
             </button>
           )}
           {ctxMenu.kind === "audio" && (
-            <button
-              onClick={() => duplicateAudioClip(ctxMenu.id)}
-              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-zinc-200 hover:bg-zinc-800 cursor-pointer"
-            >
-              <Copy className="w-3.5 h-3.5" /> Duplicar audio
-            </button>
+            <>
+              <button
+                onClick={() => setAudioModalClipId(ctxMenu.id)}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-emerald-300 hover:bg-zinc-800 cursor-pointer font-medium"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" /> Editar y recortar audio
+              </button>
+              <button
+                onClick={() => duplicateAudioClip(ctxMenu.id)}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" /> Duplicar audio
+              </button>
+            </>
           )}
           <div className="my-1 border-t border-zinc-800" />
           <button
@@ -1442,6 +1718,12 @@ export function Timeline() {
             <Trash2 className="w-3.5 h-3.5" /> Eliminar
           </button>
         </div>
+      )}
+      {cropModalClip && (
+        <VideoCropModal clip={cropModalClip} onClose={() => setCropModalClipId(null)} />
+      )}
+      {audioModalClip && (
+        <AudioEditorModal audioClip={audioModalClip} onClose={() => setAudioModalClipId(null)} />
       )}
     </section>
   );

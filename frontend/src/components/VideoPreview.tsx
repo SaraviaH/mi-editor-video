@@ -107,7 +107,10 @@ export function VideoPreview() {
     for (const v of overlayVideos) {
       if (v.previewUrl) warmProxyInBackground(v.previewUrl);
     }
-  }, [clips, overlayVideos]);
+    for (const a of audioClips) {
+      if (a.previewUrl) warmProxyInBackground(a.previewUrl);
+    }
+  }, [clips, overlayVideos, audioClips]);
 
   useEffect(() => {
     return subscribeProxyCache(() => {

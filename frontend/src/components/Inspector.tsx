@@ -22,11 +22,13 @@ import {
   Mic,
   Music,
   PanelRightClose,
+  Plus,
   Rewind,
   RotateCcw,
   RotateCw,
   Scissors,
   Sliders,
+  SlidersHorizontal,
   Sparkles,
   Sun,
   Trash2,
@@ -52,6 +54,8 @@ import {
 import { AccordionSection } from "./ui/AccordionSection";
 import { ScrubInput } from "./ui/ScrubInput";
 import { TextEditModal } from "./TextEditModal";
+import { VideoCropModal } from "./VideoCropModal";
+import { AudioEditorModal } from "./AudioEditorModal";
 
 const COLOR_SWATCHES = [
   "#FFFFFF",
@@ -103,6 +107,8 @@ export function Inspector() {
   const [aiBusy, setAiBusy] = useState<string | null>(null);
   const [aiMessage, setAiMessage] = useState<string | null>(null);
   const [textEditOpen, setTextEditOpen] = useState(false);
+  const [cropModalOpen, setCropModalOpen] = useState(false);
+  const [audioModalOpen, setAudioModalOpen] = useState(false);
 
   if (!rightPanelOpen) return null;
 
@@ -579,6 +585,15 @@ export function Inspector() {
               </div>
 
               <div className="space-y-1.5 pt-1 border-t border-zinc-800/60">
+                <button
+                  onClick={() => setCropModalOpen(true)}
+                  className="w-full inline-flex items-center justify-center gap-1.5 text-[11px] font-semibold bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/50 text-cyan-200 py-2 px-2.5 rounded-lg transition cursor-pointer"
+                  title="Dibuja visualmente con el mouse el recorte de encuadre y tiempo"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <Crop className="w-3.5 h-3.5" />
+                  <span>Recorte visual (+ Encuadre y Tiempo)</span>
+                </button>
                 <div className="flex items-center justify-between text-[10px] text-zinc-400 uppercase font-semibold">
                   <span>Recorte de bordes (Crop)</span>
                   <div className="flex gap-1">
@@ -1075,14 +1090,24 @@ export function Inspector() {
           </>
         ) : audio ? (
           <>
-            <div className="p-3 border-b border-zinc-800/80 bg-zinc-900/30">
-              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
-                <Music className="w-4 h-4 shrink-0" />
-                <span className="truncate">{audio.name}</span>
+            <div className="p-3 border-b border-zinc-800/80 bg-zinc-900/30 space-y-2">
+              <div>
+                <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+                  <Music className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{audio.name}</span>
+                </div>
+                <p className="text-[11px] text-zinc-500 font-mono mt-0.5">
+                  Pista {audio.track} · {getAudioClipDuration(audio).toFixed(2)}s
+                </p>
               </div>
-              <p className="text-[11px] text-zinc-500 font-mono mt-0.5">
-                Pista {audio.track} · {getAudioClipDuration(audio).toFixed(2)}s
-              </p>
+              <button
+                onClick={() => setAudioModalOpen(true)}
+                className="w-full inline-flex items-center justify-center gap-1.5 text-[11px] font-semibold bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-200 py-2 px-2.5 rounded-lg transition cursor-pointer"
+                title="Abrir editor de onda para seleccionar, escuchar y recortar el fragmento exacto"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Abrir Editor de Audio (Onda y Recorte)</span>
+              </button>
             </div>
 
             <AccordionSection
@@ -1641,6 +1666,12 @@ export function Inspector() {
 
       {textEditOpen && clip && (
         <TextEditModal clip={clip} onClose={() => setTextEditOpen(false)} />
+      )}
+      {cropModalOpen && clip && (
+        <VideoCropModal clip={clip} onClose={() => setCropModalOpen(false)} />
+      )}
+      {audioModalOpen && audio && (
+        <AudioEditorModal audioClip={audio} onClose={() => setAudioModalOpen(false)} />
       )}
     </aside>
   );
