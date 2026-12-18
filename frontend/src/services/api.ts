@@ -136,7 +136,9 @@ export async function uploadMediaToDrive(
   file: File
 ): Promise<{
   file: { id: string; name: string; size?: string };
-  proxyJobId: string;
+  proxyJobId: string | null;
+  proxyId?: string | null;
+  hasProxy?: boolean;
 }> {
   const form = new FormData();
   form.append("file", file);
@@ -179,6 +181,33 @@ export async function fetchJobStatus(
   jobId: string
 ): Promise<CloudJobStatus> {
   return apiFetch<CloudJobStatus>(settings, `/api/jobs/${encodeURIComponent(jobId)}`);
+}
+
+export interface DriveProjectItem {
+  id: string;
+  name: string;
+  modifiedTime?: string;
+}
+
+export async function fetchDriveProjects(
+  settings: ConnectionSettings
+): Promise<DriveProjectItem[]> {
+  const res = await apiFetch<{ projects: DriveProjectItem[] }>(
+    settings,
+    "/api/projects"
+  );
+  return res.projects || [];
+}
+
+export async function loadDriveProject(
+  settings: ConnectionSettings,
+  fileId: string
+): Promise<TimelineProjectPayload> {
+  const res = await apiFetch<{ timeline: TimelineProjectPayload }>(
+    settings,
+    `/api/projects/${encodeURIComponent(fileId)}`
+  );
+  return res.timeline;
 }
 
 export async function saveProjectToDrive(

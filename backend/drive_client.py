@@ -125,6 +125,7 @@ class DriveClient:
                 or mime.startswith("image/")
             ):
                 continue
+            is_image = mime.startswith("image/")
             proxy = proxy_by_source.get(f["id"])
             meta: dict[str, Any] = {}
             if proxy and proxy.get("description"):
@@ -141,9 +142,9 @@ class DriveClient:
                     "size": int(f.get("size", 0)),
                     "modifiedTime": f.get("modifiedTime"),
                     "webViewLink": f.get("webViewLink"),
-                    "hasProxy": proxy is not None,
-                    "proxyId": proxy["id"] if proxy else None,
-                    "duration": meta.get("duration"),
+                    "hasProxy": True if is_image else (proxy is not None),
+                    "proxyId": f["id"] if is_image else (proxy["id"] if proxy else None),
+                    "duration": 4 if is_image else meta.get("duration"),
                     "width": meta.get("width"),
                     "height": meta.get("height"),
                 }

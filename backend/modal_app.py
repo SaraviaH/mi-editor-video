@@ -251,7 +251,7 @@ def web_api():
 
     @api.post("/api/drive/upload", dependencies=[Depends(verify_secret)])
     async def upload_media_to_drive(file: UploadFile = File(...)) -> dict[str, Any]:
-        """Sube un video o audio arrastrado desde la web directo a 01_Originales y lanza proxy GPU."""
+        """Sube un video, audio o imagen arrastrado directo a 01_Originales y lanza proxy."""
         drive = DriveClient()
         folders = drive.ensure_workspace()
         filename = file.filename or f"media_{uuid.uuid4().hex[:6]}.mp4"
@@ -270,6 +270,21 @@ def web_api():
                 overwrite=False,
             )
 
+            # Imágenes no necesitan proxy FFmpeg: se cachean directo para vista previa inmediata
+            if mime_type.startswith("image/"):
+                cache_dir = Path("/cache/proxies")
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                cache_path = cache_dir / f"{uploaded['id']}.bin"
+                with open(local_path, "rb") as src_f, open(cache_path, "wb") as dst_f:
+                    dst_f.write(src_f.read())
+                proxy_volume.commit()
+                return {
+                    "file": uploaded,
+                    "proxyJobId": None,
+                    "proxyId": uploaded["id"],
+                    "hasProxy": True,
+                }
+
         job_id = f"proxy_{uuid.uuid4().hex[:10]}"
         _update_job(
             job_id,
@@ -277,10 +292,10 @@ def web_api():
             type="proxy",
             status="queued",
             progress=0,
-            message="En cola para generar proxy GPU...",
+            message="En cola para generar proxy en la nube...",
         )
         generate_proxy_task.spawn(job_id, uploaded["id"], uploaded["name"])
-        return {"file": uploaded, "proxyJobId": job_id}
+        return {"file": uploaded, "proxyJobId": job_id, "proxyId": None, "hasProxy": False}
 
     @api.post("/api/proxy", dependencies=[Depends(verify_secret)])
     def start_proxy(req: ProxyRequest) -> dict[str, Any]:
@@ -291,16 +306,31 @@ def web_api():
 
     @api.get("/api/proxy-stream/{proxy_file_id}", dependencies=[Depends(verify_secret)])
     def stream_proxy(proxy_file_id: str, request: Request):
-        """Sirve el proxy ligero con soporte HTTP Range (206) para scrub fluido."""
+        """Sirve el proxy ligero o imagen con soporte HTTP Range (206) para scrub fluido."""
         proxy_volume.reload()
         cache_dir = Path("/cache/proxies")
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_path = cache_dir / f"{proxy_file_id}.mp4"
+        alt_bin = cache_dir / f"{proxy_file_id}.bin"
+        if alt_bin.exists():
+            cache_path = alt_bin
 
+        media_type = "video/mp4"
         if not cache_path.exists():
             drive = DriveClient()
+            meta = (
+                drive.service.files()
+                .get(fileId=proxy_file_id, fields="mimeType")
+                .execute()
+            )
+            mt = meta.get("mimeType", "video/mp4")
+            if mt.startswith("image/"):
+                cache_path = alt_bin
+                media_type = mt
             drive.download_file(proxy_file_id, str(cache_path))
             proxy_volume.commit()
+        elif cache_path == alt_bin:
+            media_type = "image/png"
 
         file_size = cache_path.stat().st_size
         range_header = request.headers.get("range")
@@ -335,7 +365,7 @@ def web_api():
         }
         status_code = 206 if range_header else 200
         return StreamingResponse(
-            iter_file(), status_code=status_code, media_type="video/mp4", headers=headers
+            iter_file(), status_code=status_code, media_type=media_type, headers=headers
         )
 
     @api.get("/api/projects", dependencies=[Depends(verify_secret)])

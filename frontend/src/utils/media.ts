@@ -1,4 +1,5 @@
 import { FilterPresetId, MediaAsset, MediaKind } from "../types/editor";
+import { saveMediaBlob } from "../storage/localDb";
 
 export const FILTER_PRESETS: Record<
   FilterPresetId,
@@ -230,11 +231,17 @@ export async function createLocalAssetFromFile(file: File): Promise<MediaAsset |
   const kind = detectMediaKind(file);
   if (!kind) return null;
 
+  const assetId = `local_${crypto.randomUUID().slice(0, 8)}`;
   const blobUrl = URL.createObjectURL(file);
+
+  // Guardar el archivo real en IndexedDB para sobrevivir a recargas (F5) y cierres
+  saveMediaBlob(assetId, file, file.name).catch(() => {
+    // Si la cuota del navegador está llena, seguir funcionando en sesión
+  });
 
   if (kind === "image") {
     return {
-      id: `local_${crypto.randomUUID().slice(0, 8)}`,
+      id: assetId,
       name: file.name,
       kind: "image",
       origin: "local",
@@ -250,7 +257,7 @@ export async function createLocalAssetFromFile(file: File): Promise<MediaAsset |
   if (kind === "video") {
     const meta = await extractVideoMetadataAndThumb(blobUrl);
     return {
-      id: `local_${crypto.randomUUID().slice(0, 8)}`,
+      id: assetId,
       name: file.name,
       kind: "video",
       origin: "local",
@@ -268,7 +275,7 @@ export async function createLocalAssetFromFile(file: File): Promise<MediaAsset |
 
   const audioMeta = await extractAudioMetadataAndWaveform(file, blobUrl);
   return {
-    id: `local_${crypto.randomUUID().slice(0, 8)}`,
+    id: assetId,
     name: file.name,
     kind: "audio",
     origin: "local",

@@ -9,16 +9,58 @@ import { Timeline } from "./components/Timeline";
 import { SettingsModal } from "./components/SettingsModal";
 import { RenderModal } from "./components/RenderModal";
 import { CommandPalette } from "./components/CommandPalette";
+import { ProjectsModal } from "./components/ProjectsModal";
 import { useEditorStore } from "./store/useEditorStore";
-import { createLocalAssetFromFile, detectMediaKind } from "./utils/media";
+import { importMediaFileWithPersistence } from "./utils/cloudSync";
 
 export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [renderOpen, setRenderOpen] = useState(false);
   const [commandsOpen, setCommandsOpen] = useState(false);
+  const [projectsOpen, setProjectsOpen] = useState(false);
   const [globalDragging, setGlobalDragging] = useState(false);
 
-  // Atajos de teclado Pro (Espacio, V, C, S, M, Supr, Ctrl+K, Ctrl+Z/Y)
+  // 1. Restaurar automáticamente la última edición guardada en IndexedDB al abrir la web
+  useEffect(() => {
+    useEditorStore.getState().hydrateFromIndexedDb();
+  }, []);
+
+  // 2. Autoguardado automático en IndexedDB tras cada cambio (debounce 700 ms)
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsubscribe = useEditorStore.subscribe((state, prev) => {
+      if (!state.hydrated) return;
+      const changed =
+        state.projectName !== prev.projectName ||
+        state.aspectRatio !== prev.aspectRatio ||
+        state.assets !== prev.assets ||
+        state.clips !== prev.clips ||
+        state.audioClips !== prev.audioClips ||
+        state.imageOverlays !== prev.imageOverlays ||
+        state.overlays !== prev.overlays ||
+        state.markers !== prev.markers ||
+        state.tracks !== prev.tracks;
+
+      if (!changed) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        useEditorStore.getState().persistNowToIndexedDb();
+      }, 700);
+    });
+
+    const onBeforeUnload = () => {
+      useEditorStore.getState().persistNowToIndexedDb();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+
+    return () => {
+      unsubscribe();
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
+
+  // 3. Atajos de teclado Pro
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
@@ -81,7 +123,7 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Drag & Drop global
+  // 4. Drag & Drop global (guarda en IndexedDB + auto-sube a Google Drive en segundo plano)
   useEffect(() => {
     let dragCounter = 0;
 
@@ -107,19 +149,8 @@ export default function App() {
       if (!e.dataTransfer?.files?.length) return;
       e.preventDefault();
 
-      const state = useEditorStore.getState();
       for (const file of Array.from(e.dataTransfer.files)) {
-        if (!detectMediaKind(file)) continue;
-        const asset = await createLocalAssetFromFile(file);
-        if (!asset) continue;
-        state.addLocalAsset(asset);
-        if (asset.kind === "video") {
-          state.addClipFromAsset(asset);
-        } else if (asset.kind === "image") {
-          state.addImageOverlayFromAsset(asset);
-        } else {
-          state.addAudioFromAsset(asset, "A1");
-        }
+        await importMediaFileWithPersistence(file, { addToTimeline: true });
       }
     };
 
@@ -141,6 +172,7 @@ export default function App() {
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenRender={() => setRenderOpen(true)}
         onOpenCommands={() => setCommandsOpen(true)}
+        onOpenProjects={() => setProjectsOpen(true)}
       />
 
       <main className="flex-1 flex min-h-0 overflow-hidden">
@@ -160,12 +192,18 @@ export default function App() {
               Suelta tus videos, audios o imágenes aquí
             </p>
             <p className="text-xs text-zinc-400">
-              Se importarán automáticamente listos para editar en sus pistas
+              Se autoguardan en este navegador y se suben a Google Drive en segundo plano
             </p>
           </div>
         </div>
       )}
 
+      {projectsOpen && (
+        <ProjectsModal
+          onClose={() => setProjectsOpen(false)}
+          onOpenSettings={() => setSettingsOpen(true)}
+        />
+      )}
       {commandsOpen && (
         <CommandPalette
           onClose={() => setCommandsOpen(false)}

@@ -1,6 +1,7 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Cloud,
+  CloudUpload,
   Cpu,
   Film,
   GripVertical,
@@ -19,10 +20,14 @@ import {
   fetchDriveFiles,
   fetchJobStatus,
   requestProxyGeneration,
-  uploadMediaToDrive,
 } from "../services/api";
 import { MediaAsset } from "../types/editor";
-import { createLocalAssetFromFile, detectMediaKind } from "../utils/media";
+import {
+  getActiveUploadsSnapshot,
+  importMediaFileWithPersistence,
+  subscribeUploadState,
+  syncLocalAssetToDrive,
+} from "../utils/cloudSync";
 
 function formatBytes(bytes: number): string {
   if (!bytes) return "";
@@ -48,8 +53,9 @@ export function MediaBin({
   const {
     assets,
     connection,
+    autoUploadToDrive,
+    setAutoUploadToDrive,
     setDriveAssets,
-    addLocalAsset,
     updateAsset,
     addClipFromAsset,
     addAudioFromAsset,
@@ -58,14 +64,27 @@ export function MediaBin({
 
   const [filter, setFilter] = useState<"all" | "video" | "audio" | "image">("all");
   const [loadingDrive, setLoadingDrive] = useState(false);
-  const [uploadingCount, setUploadingCount] = useState(0);
   const [dragOverBin, setDragOverBin] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [uploadStates, setUploadStates] = useState<Record<string, string>>(
+    getActiveUploadsSnapshot
+  );
   const [proxyJobs, setProxyJobs] = useState<
     Record<string, { progress: number; message: string }>
   >({});
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    return subscribeUploadState((assetId, status) => {
+      setUploadStates((prev) => {
+        const next = { ...prev };
+        if (status === null) delete next[assetId];
+        else next[assetId] = status;
+        return next;
+      });
+    });
+  }, []);
 
   const pollProxyJob = (assetId: string, jobId: string, fallbackDuration = 10) => {
     const poll = async () => {
@@ -114,7 +133,7 @@ export function MediaBin({
   };
 
   const handleSyncDrive = async () => {
-    if (!connection.apiUrl) {
+    if (!connection.apiUrl || !connection.appSecret) {
       onOpenSettings();
       return;
     }
@@ -134,7 +153,7 @@ export function MediaBin({
     setError(null);
     setProxyJobs((prev) => ({
       ...prev,
-      [asset.id]: { progress: 5, message: "Iniciando GPU..." },
+      [asset.id]: { progress: 5, message: "Iniciando nube..." },
     }));
     try {
       const jobId = await requestProxyGeneration(connection, asset.id, asset.name);
@@ -149,44 +168,23 @@ export function MediaBin({
     }
   };
 
-  const importFiles = async (fileList: FileList | File[], uploadToCloud = false) => {
-    const files = Array.from(fileList).filter((f) => detectMediaKind(f) !== null);
-    if (!files.length) return;
-
+  const handleManualUploadToDrive = async (asset: MediaAsset) => {
+    if (!connection.apiUrl || !connection.appSecret) {
+      onOpenSettings();
+      return;
+    }
     setError(null);
-    for (const file of files) {
-      if (uploadToCloud && connection.apiUrl) {
-        setUploadingCount((c) => c + 1);
-        try {
-          const uploaded = await uploadMediaToDrive(connection, file);
-          const kind = detectMediaKind(file) ?? "video";
-          const cloudAsset: MediaAsset = {
-            id: uploaded.file.id,
-            name: uploaded.file.name,
-            kind,
-            origin: "drive",
-            mimeType: file.type || "application/octet-stream",
-            size: file.size,
-            hasProxy: false,
-            duration: kind === "image" ? 4 : 10,
-          };
-          addLocalAsset(cloudAsset);
-          setProxyJobs((prev) => ({
-            ...prev,
-            [cloudAsset.id]: { progress: 8, message: "Generando proxy GPU..." },
-          }));
-          pollProxyJob(cloudAsset.id, uploaded.proxyJobId, 10);
-        } catch (err) {
-          setError(err instanceof Error ? err.message : "Error subiendo archivo.");
-        } finally {
-          setUploadingCount((c) => Math.max(0, c - 1));
-        }
-      } else {
-        const localAsset = await createLocalAssetFromFile(file);
-        if (localAsset) {
-          addLocalAsset(localAsset);
-        }
-      }
+    try {
+      await syncLocalAssetToDrive(asset);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error subiendo archivo a Drive.");
+    }
+  };
+
+  const importFiles = async (fileList: FileList | File[]) => {
+    setError(null);
+    for (const file of Array.from(fileList)) {
+      await importMediaFileWithPersistence(file, { addToTimeline: false });
     }
   };
 
@@ -194,7 +192,7 @@ export function MediaBin({
     e.preventDefault();
     setDragOverBin(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      await importFiles(e.dataTransfer.files, false);
+      await importFiles(e.dataTransfer.files);
     }
   };
 
@@ -204,6 +202,7 @@ export function MediaBin({
   const videoCount = assets.filter((a) => a.kind === "video").length;
   const audioCount = assets.filter((a) => a.kind === "audio").length;
   const imageCount = assets.filter((a) => a.kind === "image").length;
+  const cloudReady = Boolean(connection.apiUrl && connection.appSecret);
 
   return (
     <aside
@@ -267,12 +266,26 @@ export function MediaBin({
             multiple
             accept="video/*,audio/*,image/*"
             onChange={(e) => {
-              if (e.target.files) importFiles(e.target.files, false);
+              if (e.target.files) importFiles(e.target.files);
               e.target.value = "";
             }}
             className="hidden"
           />
         </div>
+
+        {/* Toggle de auto-subida a Drive */}
+        <label className="flex items-center justify-between gap-2 text-[11px] bg-zinc-900/70 border border-zinc-800/80 rounded-lg px-2.5 py-1.5 cursor-pointer">
+          <span className="text-zinc-300 inline-flex items-center gap-1.5">
+            <CloudUpload className="w-3.5 h-3.5 text-cyan-400" />
+            Auto-subir a Drive
+          </span>
+          <input
+            type="checkbox"
+            checked={autoUploadToDrive}
+            onChange={(e) => setAutoUploadToDrive(e.target.checked)}
+            className="accent-cyan-500 cursor-pointer"
+          />
+        </label>
 
         {/* Pestañas de filtro */}
         <div className="grid grid-cols-4 bg-zinc-900/90 border border-zinc-800/80 rounded-lg p-0.5 text-[10px]">
@@ -318,13 +331,6 @@ export function MediaBin({
           </button>
         </div>
 
-        {uploadingCount > 0 && (
-          <div className="flex items-center gap-2 text-[11px] text-cyan-300 bg-cyan-500/10 border border-cyan-500/30 rounded-md px-2.5 py-1.5">
-            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-            <span>Subiendo {uploadingCount} archivo(s) a Google Drive...</span>
-          </div>
-        )}
-
         {error && (
           <div className="text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-md p-2">
             {error}
@@ -345,13 +351,14 @@ export function MediaBin({
               Arrastra videos, audios o logos aquí
             </p>
             <p className="text-[11px] text-zinc-500 leading-relaxed">
-              MP4, MOV, MP3, WAV, PNG, JPG. Luego arrástralos directo a las pistas del
-              timeline.
+              Se guardan solos en este navegador y (si conectaste Modal) se suben a tu
+              Google Drive en segundo plano.
             </p>
           </div>
         ) : (
           filteredAssets.map((asset) => {
             const job = proxyJobs[asset.id];
+            const uploadBadge = uploadStates[asset.id];
             const isAudio = asset.kind === "audio";
             const isImage = asset.kind === "image";
 
@@ -443,7 +450,12 @@ export function MediaBin({
                     </p>
                   </div>
 
-                  {job ? (
+                  {uploadBadge ? (
+                    <div className="flex items-center gap-1.5 text-[10px] text-cyan-300 bg-cyan-500/10 border border-cyan-500/25 rounded px-2 py-1">
+                      <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                      <span className="truncate">{uploadBadge}</span>
+                    </div>
+                  ) : job ? (
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[10px] text-cyan-300">
                         <span className="inline-flex items-center gap-1 truncate">
@@ -465,7 +477,20 @@ export function MediaBin({
                       className="w-full inline-flex items-center justify-center gap-1.5 text-[11px] font-medium bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30 py-1 rounded-md transition cursor-pointer"
                     >
                       <Cpu className="w-3 h-3" />
-                      Generar Proxy GPU
+                      Generar Proxy en nube
+                    </button>
+                  ) : asset.origin === "local" ? (
+                    <button
+                      onClick={() => handleManualUploadToDrive(asset)}
+                      className="w-full inline-flex items-center justify-center gap-1.5 text-[10px] font-medium bg-zinc-800/80 hover:bg-cyan-500/20 text-zinc-300 hover:text-cyan-200 border border-zinc-700/80 hover:border-cyan-500/40 py-1 rounded-md transition cursor-pointer"
+                      title={
+                        cloudReady
+                          ? "Subir este archivo a tu Google Drive para renderizar en la nube"
+                          : "Configura tu clave de Modal para subir a Google Drive"
+                      }
+                    >
+                      <CloudUpload className="w-3 h-3" />
+                      Subir a Google Drive
                     </button>
                   ) : null}
                 </div>

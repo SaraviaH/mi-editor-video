@@ -15,8 +15,19 @@ import {
   ToolMode,
   TrackControlState,
 } from "../types/editor";
-import { loadConnectionSettings, saveConnectionSettings } from "../services/api";
+import {
+  buildProxyStreamUrl,
+  loadConnectionSettings,
+  saveConnectionSettings,
+} from "../services/api";
 import { FILTER_PRESETS, generateFallbackWaveform } from "../utils/media";
+import {
+  clearLocalWorkspace,
+  getAllMediaBlobs,
+  loadWorkspaceSnapshot,
+  saveMediaBlob,
+  saveWorkspaceSnapshot,
+} from "../storage/localDb";
 
 const CLIP_COLORS = [
   "from-cyan-600/85 to-sky-700/85 border-cyan-400/70",
@@ -119,6 +130,10 @@ interface EditorState {
   activeSidebarTab: SidebarTab;
   leftPanelOpen: boolean;
   rightPanelOpen: boolean;
+  hydrated: boolean;
+  saveStatus: "idle" | "saving" | "saved" | "cloud-saved" | "error";
+  lastSavedAt: number | null;
+  autoUploadToDrive: boolean;
   connection: ConnectionSettings;
   past: HistorySnapshot[];
   future: HistorySnapshot[];
@@ -131,6 +146,11 @@ interface EditorState {
   setShowSafeArea: (show: boolean) => void;
   setMasterVolume: (vol: number) => void;
   setActiveSidebarTab: (tab: SidebarTab) => void;
+  setAutoUploadToDrive: (enabled: boolean) => void;
+  setSaveStatus: (
+    status: "idle" | "saving" | "saved" | "cloud-saved" | "error",
+    ts?: number
+  ) => void;
   toggleLeftPanel: () => void;
   toggleRightPanel: () => void;
   toggleTrackControl: (track: TrackKey, field: keyof TrackControlState) => void;
@@ -138,6 +158,19 @@ interface EditorState {
   setIsPlaying: (playing: boolean) => void;
   togglePlay: () => void;
   setConnection: (settings: ConnectionSettings) => void;
+
+  hydrateFromIndexedDb: () => Promise<void>;
+  persistNowToIndexedDb: () => Promise<void>;
+  resetProject: () => Promise<void>;
+  promoteLocalAssetToDrive: (
+    localId: string,
+    driveId: string,
+    proxyId?: string | null
+  ) => void;
+  restoreFromProjectPayload: (
+    payload: Partial<TimelineProjectPayload>,
+    availableDriveAssets?: MediaAsset[]
+  ) => void;
 
   setDriveAssets: (driveAssets: MediaAsset[]) => void;
   addLocalAsset: (asset: MediaAsset) => void;
@@ -227,6 +260,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   activeSidebarTab: "media",
   leftPanelOpen: true,
   rightPanelOpen: true,
+  hydrated: false,
+  saveStatus: "idle",
+  lastSavedAt: null,
+  autoUploadToDrive: true,
   connection: loadConnectionSettings(),
   past: [],
   future: [],
@@ -247,8 +284,325 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         state.activeSidebarTab === tab ? !state.leftPanelOpen : true,
     })),
 
+  setAutoUploadToDrive: (autoUploadToDrive) => set({ autoUploadToDrive }),
+  setSaveStatus: (saveStatus, ts) =>
+    set((state) => ({
+      saveStatus,
+      lastSavedAt: ts ?? (saveStatus === "saved" || saveStatus === "cloud-saved" ? Date.now() : state.lastSavedAt),
+    })),
+
   toggleLeftPanel: () => set((state) => ({ leftPanelOpen: !state.leftPanelOpen })),
   toggleRightPanel: () => set((state) => ({ rightPanelOpen: !state.rightPanelOpen })),
+
+  hydrateFromIndexedDb: async () => {
+    try {
+      const [snapshot, blobMap] = await Promise.all([
+        loadWorkspaceSnapshot(),
+        getAllMediaBlobs(),
+      ]);
+      if (!snapshot) {
+        set({ hydrated: true });
+        return;
+      }
+
+      const connection = get().connection;
+      const liveUrlById = new Map<string, string>();
+      const thumbById = new Map<string, string>();
+
+      const restoredAssets: MediaAsset[] = [];
+      for (const a of snapshot.assets || []) {
+        if (a.origin === "local") {
+          const blob = blobMap.get(a.id);
+          if (blob) {
+            const url = URL.createObjectURL(blob);
+            liveUrlById.set(a.id, url);
+            const thumb = a.kind === "image" ? url : a.thumbnailUrl;
+            if (thumb) thumbById.set(a.id, thumb);
+            restoredAssets.push({
+              ...a,
+              previewUrl: url,
+              thumbnailUrl: thumb,
+            });
+          }
+        } else {
+          const proxyUrl =
+            a.proxyId && connection.apiUrl
+              ? buildProxyStreamUrl(connection, a.proxyId)
+              : a.previewUrl;
+          if (proxyUrl) liveUrlById.set(a.id, proxyUrl);
+          if (a.thumbnailUrl) thumbById.set(a.id, a.thumbnailUrl);
+          restoredAssets.push({
+            ...a,
+            previewUrl: proxyUrl,
+          });
+        }
+      }
+
+      const restoredClips = (snapshot.clips || [])
+        .map((c): TimelineClip | null => {
+          const url = liveUrlById.get(c.sourceId) || (c.origin === "drive" ? c.previewUrl : "");
+          if (!url) return null;
+          return {
+            ...c,
+            previewUrl: url,
+            thumbnailUrl: thumbById.get(c.sourceId) || c.thumbnailUrl,
+          };
+        })
+        .filter((c): c is TimelineClip => c !== null);
+
+      const restoredAudio = (snapshot.audioClips || [])
+        .map((a) => {
+          const url = liveUrlById.get(a.sourceId) || (a.origin === "drive" ? a.previewUrl : "");
+          if (!url) return null;
+          return { ...a, previewUrl: url };
+        })
+        .filter((a): a is AudioClip => a !== null);
+
+      const restoredImages = (snapshot.imageOverlays || [])
+        .map((img) => {
+          const url =
+            liveUrlById.get(img.sourceId) ||
+            (img.previewUrl.startsWith("data:") ? img.previewUrl : "");
+          if (!url) return null;
+          return { ...img, previewUrl: url };
+        })
+        .filter((i): i is ImageOverlay => i !== null);
+
+      set({
+        projectName: snapshot.projectName || "Mi Proyecto Pro",
+        aspectRatio: snapshot.aspectRatio || "16:9",
+        fps: snapshot.fps || 30,
+        currentTime: snapshot.currentTime || 0,
+        assets: restoredAssets,
+        clips: restoredClips,
+        audioClips: restoredAudio,
+        imageOverlays: restoredImages,
+        overlays: snapshot.overlays || [],
+        markers: snapshot.markers || [],
+        tracks: snapshot.tracks || get().tracks,
+        hydrated: true,
+        saveStatus: "saved",
+        lastSavedAt: snapshot.updatedAt || Date.now(),
+      });
+    } catch {
+      set({ hydrated: true });
+    }
+  },
+
+  persistNowToIndexedDb: async () => {
+    const s = get();
+    if (!s.hydrated) return;
+    set({ saveStatus: "saving" });
+    try {
+      const updatedAt = Date.now();
+      await saveWorkspaceSnapshot({
+        version: 3,
+        updatedAt,
+        projectName: s.projectName,
+        aspectRatio: s.aspectRatio,
+        fps: s.fps,
+        currentTime: s.currentTime,
+        assets: s.assets,
+        clips: s.clips,
+        audioClips: s.audioClips,
+        imageOverlays: s.imageOverlays,
+        overlays: s.overlays,
+        markers: s.markers,
+        tracks: s.tracks,
+      });
+      set({ saveStatus: "saved", lastSavedAt: updatedAt });
+    } catch {
+      set({ saveStatus: "error" });
+    }
+  },
+
+  resetProject: async () => {
+    await clearLocalWorkspace().catch(() => {});
+    set({
+      projectName: "Nuevo Proyecto",
+      aspectRatio: "16:9",
+      clips: [],
+      audioClips: [],
+      imageOverlays: [],
+      overlays: [],
+      markers: [],
+      selectedClipId: null,
+      selectedAudioId: null,
+      selectedImageId: null,
+      selectedOverlayId: null,
+      currentTime: 0,
+      isPlaying: false,
+      past: [],
+      future: [],
+      saveStatus: "idle",
+      lastSavedAt: null,
+    });
+  },
+
+  promoteLocalAssetToDrive: (localId, driveId, proxyId) =>
+    set((state) => {
+      const streamUrl =
+        proxyId && state.connection.apiUrl
+          ? buildProxyStreamUrl(state.connection, proxyId)
+          : undefined;
+      return {
+        assets: state.assets.map((a) =>
+          a.id === localId
+            ? {
+                ...a,
+                id: driveId,
+                origin: "drive",
+                proxyId: proxyId ?? a.proxyId ?? null,
+                hasProxy: Boolean(proxyId) || a.hasProxy,
+                previewUrl: a.previewUrl || streamUrl,
+              }
+            : a
+        ),
+        clips: state.clips.map((c) =>
+          c.sourceId === localId
+            ? { ...c, sourceId: driveId, origin: "drive" }
+            : c
+        ),
+        audioClips: state.audioClips.map((a) =>
+          a.sourceId === localId
+            ? { ...a, sourceId: driveId, origin: "drive" }
+            : a
+        ),
+        imageOverlays: state.imageOverlays.map((img) =>
+          img.sourceId === localId
+            ? { ...img, sourceId: driveId, origin: "drive" }
+            : img
+        ),
+      };
+    }),
+
+  restoreFromProjectPayload: (payload, availableDriveAssets) =>
+    set((state) => {
+      const mergedAssets = availableDriveAssets
+        ? [
+            ...availableDriveAssets,
+            ...state.assets.filter(
+              (existing) => !availableDriveAssets.some((d) => d.id === existing.id)
+            ),
+          ]
+        : state.assets;
+
+      const assetById = new Map(mergedAssets.map((a) => [a.id, a]));
+
+      const restoredClips: TimelineClip[] = (payload.clips || []).map((c, idx) => {
+        const asset = assetById.get(c.sourceId);
+        return {
+          id: c.id || `clip_${crypto.randomUUID().slice(0, 8)}`,
+          sourceId: c.sourceId,
+          name: c.name || asset?.name || `Clip ${idx + 1}`,
+          origin: asset?.origin ?? "drive",
+          previewUrl: asset?.previewUrl || "",
+          thumbnailUrl: asset?.thumbnailUrl,
+          sourceDuration: Math.max(c.sourceEnd || 10, asset?.duration || 10),
+          sourceStart: c.sourceStart ?? 0,
+          sourceEnd: c.sourceEnd ?? asset?.duration ?? 10,
+          volume: c.volume ?? 1,
+          muted: Boolean(c.muted),
+          speed: c.speed ?? 1,
+          reverse: Boolean(c.reverse),
+          cropTop: c.cropTop ?? 0,
+          cropBottom: c.cropBottom ?? 0,
+          cropLeft: c.cropLeft ?? 0,
+          cropRight: c.cropRight ?? 0,
+          fitMode: c.fitMode ?? "contain",
+          scale: c.scale ?? 1,
+          posX: c.posX ?? 0,
+          posY: c.posY ?? 0,
+          rotation: c.rotation ?? 0,
+          flipH: Boolean(c.flipH),
+          flipV: Boolean(c.flipV),
+          filterPreset: "normal",
+          brightness: c.brightness ?? 0,
+          contrast: c.contrast ?? 1,
+          saturation: c.saturation ?? 1,
+          hue: c.hue ?? 0,
+          blur: c.blur ?? 0,
+          sepia: c.sepia ?? 0,
+          vignette: Boolean(c.vignette),
+          opacity: c.opacity ?? 1,
+          transitionIn: c.transitionIn ?? "none",
+          transitionOut: c.transitionOut ?? "none",
+          transitionDuration: c.transitionDuration ?? 0.5,
+          color: CLIP_COLORS[idx % CLIP_COLORS.length],
+        };
+      });
+
+      const restoredAudio: AudioClip[] = (payload.audioClips || []).map((a) => {
+        const asset = assetById.get(a.sourceId);
+        return {
+          id: a.id || `aud_${crypto.randomUUID().slice(0, 8)}`,
+          track: a.track || "A1",
+          sourceId: a.sourceId,
+          name: a.name || asset?.name || "Audio",
+          origin: asset?.origin ?? "drive",
+          previewUrl: asset?.previewUrl || "",
+          waveform: asset?.waveform || generateFallbackWaveform(80),
+          sourceDuration: Math.max(a.sourceEnd || 10, asset?.duration || 10),
+          sourceStart: a.sourceStart ?? 0,
+          sourceEnd: a.sourceEnd ?? asset?.duration ?? 10,
+          timelineStart: a.timelineStart ?? 0,
+          volume: a.volume ?? 0.85,
+          muted: Boolean(a.muted),
+          fadeIn: a.fadeIn ?? 0,
+          fadeOut: a.fadeOut ?? 0,
+        };
+      });
+
+      const restoredImages: ImageOverlay[] = (payload.imageOverlays || []).map((img) => {
+        const asset = assetById.get(img.sourceId);
+        return {
+          id: img.id || `img_${crypto.randomUUID().slice(0, 8)}`,
+          sourceId: img.sourceId,
+          name: img.name || asset?.name || "Imagen",
+          origin: asset?.origin ?? "drive",
+          previewUrl: asset?.previewUrl || "",
+          startTime: img.startTime ?? 0,
+          endTime: img.endTime ?? 4,
+          x: img.x ?? 50,
+          y: img.y ?? 50,
+          scale: img.scale ?? 30,
+          opacity: img.opacity ?? 1,
+        };
+      });
+
+      const restoredOverlays: TextOverlay[] = (payload.overlays || []).map((o) => ({
+        id: o.id || `txt_${crypto.randomUUID().slice(0, 8)}`,
+        text: o.text || "Texto",
+        startTime: o.startTime ?? 0,
+        endTime: o.endTime ?? 3,
+        fontSize: o.fontSize ?? 54,
+        fontFamily: o.fontFamily ?? "sans",
+        color: o.color ?? "#FFFFFF",
+        bgOpacity: o.bgOpacity ?? 0.55,
+        x: 50,
+        y: 84,
+        position: "bottom",
+        animation: "fade",
+      }));
+
+      return {
+        ...pushHistory(state),
+        assets: mergedAssets,
+        projectName: payload.projectName || state.projectName,
+        aspectRatio: payload.aspectRatio || state.aspectRatio,
+        fps: payload.fps || 30,
+        clips: restoredClips,
+        audioClips: restoredAudio,
+        imageOverlays: restoredImages,
+        overlays: restoredOverlays,
+        selectedClipId: restoredClips[0]?.id ?? null,
+        selectedAudioId: null,
+        selectedImageId: null,
+        selectedOverlayId: null,
+        currentTime: 0,
+        isPlaying: false,
+      };
+    }),
 
   toggleTrackControl: (track, field) =>
     set((state) => ({
@@ -475,6 +829,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   addFreezeFrame: (dataUrl, label = "Cuadro congelado") =>
     set((state) => {
       const id = `freeze_${crypto.randomUUID().slice(0, 8)}`;
+      // Persistir la captura PNG también en IndexedDB
+      fetch(dataUrl)
+        .then((r) => r.blob())
+        .then((b) => saveMediaBlob(id, b, `${label}.png`))
+        .catch(() => {});
       const asset: MediaAsset = {
         id,
         name: `${label}.png`,

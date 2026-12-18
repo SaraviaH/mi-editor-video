@@ -29,7 +29,7 @@ import {
   useEditorStore,
 } from "../store/useEditorStore";
 import { AudioTrackId } from "../types/editor";
-import { createLocalAssetFromFile, detectMediaKind } from "../utils/media";
+import { importMediaFileWithPersistence } from "../utils/cloudSync";
 
 interface ContextMenuState {
   x: number;
@@ -368,19 +368,11 @@ export function Timeline() {
 
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       for (const file of Array.from(e.dataTransfer.files)) {
-        const kind = detectMediaKind(file);
-        if (!kind) continue;
-        const created = await createLocalAssetFromFile(file);
-        if (!created) continue;
-        addLocalAsset(created);
-        if (created.kind === "image") {
-          addImageOverlayFromAsset(created, dropTime);
-        } else if (created.kind === "video" && targetTrack === "V1") {
-          addClipFromAsset(created);
-        } else {
-          const audioTrack: AudioTrackId = targetTrack === "A2" ? "A2" : "A1";
-          addAudioFromAsset(created, audioTrack, dropTime);
-        }
+        await importMediaFileWithPersistence(file, {
+          addToTimeline: true,
+          targetTrack,
+          dropTime,
+        });
       }
     }
   };
