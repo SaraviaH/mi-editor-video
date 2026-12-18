@@ -7,6 +7,10 @@ import {
 import { detectMediaKind, generateFallbackWaveform } from "../utils/media";
 
 const STORAGE_KEY = "mi_editor_connection_v1";
+export const DEFAULT_API_URL = (
+  import.meta.env.VITE_API_URL ||
+  "https://josesaraviahuaman--mi-editor-video-web-api.modal.run"
+).replace(/\/+$/, "");
 
 export function loadConnectionSettings(): ConnectionSettings {
   try {
@@ -14,7 +18,7 @@ export function loadConnectionSettings(): ConnectionSettings {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<ConnectionSettings>;
       return {
-        apiUrl: (parsed.apiUrl || import.meta.env.VITE_API_URL || "").replace(/\/+$/, ""),
+        apiUrl: (parsed.apiUrl || DEFAULT_API_URL).replace(/\/+$/, ""),
         appSecret: parsed.appSecret || "",
       };
     }
@@ -22,7 +26,7 @@ export function loadConnectionSettings(): ConnectionSettings {
     // ignore storage errors
   }
   return {
-    apiUrl: (import.meta.env.VITE_API_URL || "").replace(/\/+$/, ""),
+    apiUrl: DEFAULT_API_URL,
     appSecret: "",
   };
 }

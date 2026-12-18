@@ -24,13 +24,11 @@ export default function App() {
   const [unlocked, setUnlocked] = useState<boolean>(() => isSessionUnlocked());
   const [view, setView] = useState<AppView>("hub");
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"appearance" | "cloud">("appearance");
   const [renderOpen, setRenderOpen] = useState(false);
   const [commandsOpen, setCommandsOpen] = useState(false);
   const [globalDragging, setGlobalDragging] = useState(false);
 
-  const openSettings = (tab: "appearance" | "cloud" = "appearance") => {
-    setSettingsTab(tab);
+  const openSettings = () => {
     setSettingsOpen(true);
   };
 
@@ -208,7 +206,7 @@ export default function App() {
     };
   }, [unlocked, view]);
 
-  // PANTALLA 1: ACCESO CON CLAVE (VIEA GATE)
+  // PANTALLA 1: ACCESO CON PIN DE 5 DÍGITOS (VIEA GATE)
   if (!unlocked) {
     return (
       <>
@@ -217,14 +215,9 @@ export default function App() {
             setUnlocked(true);
             setView("hub");
           }}
-          onOpenSettings={() => openSettings("appearance")}
+          onOpenSettings={openSettings}
         />
-        {settingsOpen && (
-          <SettingsModal
-            initialTab={settingsTab}
-            onClose={() => setSettingsOpen(false)}
-          />
-        )}
+        {settingsOpen && <SettingsModal onClose={() => setSettingsOpen(false)} />}
       </>
     );
   }
@@ -235,12 +228,11 @@ export default function App() {
       <>
         <ProjectsHub
           onEnterEditor={() => setView("editor")}
-          onOpenSettings={() => openSettings("appearance")}
+          onOpenSettings={openSettings}
           onLockSession={handleLockSession}
         />
         {settingsOpen && (
           <SettingsModal
-            initialTab={settingsTab}
             onClose={() => setSettingsOpen(false)}
             onLockSession={handleLockSession}
           />
@@ -254,14 +246,14 @@ export default function App() {
     <div className="h-screen w-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden relative">
       <Header
         onBackToHub={() => setView("hub")}
-        onOpenSettings={() => openSettings("appearance")}
+        onOpenSettings={openSettings}
         onOpenRender={() => setRenderOpen(true)}
         onOpenCommands={() => setCommandsOpen(true)}
       />
 
       <main className="flex-1 flex min-h-0 overflow-hidden">
         <LeftRail />
-        <LeftPanel onOpenSettings={() => openSettings("cloud")} />
+        <LeftPanel onOpenSettings={openSettings} />
         <VideoPreview />
         <Inspector />
       </main>
@@ -276,7 +268,7 @@ export default function App() {
               Suelta tus videos, audios o imágenes aquí
             </p>
             <p className="text-xs text-zinc-400">
-              Se guardan en este proyecto y se sincronizan con Google Drive en segundo plano
+              Se guardan en este proyecto y se respaldan automáticamente
             </p>
           </div>
         </div>
@@ -286,12 +278,11 @@ export default function App() {
         <CommandPalette
           onClose={() => setCommandsOpen(false)}
           onOpenRender={() => setRenderOpen(true)}
-          onOpenSettings={() => openSettings("appearance")}
+          onOpenSettings={openSettings}
         />
       )}
       {settingsOpen && (
         <SettingsModal
-          initialTab={settingsTab}
           onClose={() => setSettingsOpen(false)}
           onLockSession={handleLockSession}
         />
@@ -299,7 +290,7 @@ export default function App() {
       {renderOpen && (
         <RenderModal
           onClose={() => setRenderOpen(false)}
-          onOpenSettings={() => openSettings("cloud")}
+          onOpenSettings={openSettings}
         />
       )}
     </div>

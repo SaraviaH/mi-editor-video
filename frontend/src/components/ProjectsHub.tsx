@@ -543,12 +543,11 @@ export function ProjectsHub({
           <div className="mt-auto rounded-2xl border border-zinc-800 bg-zinc-900/60 p-3 space-y-1.5 text-[11px] text-zinc-400">
             <div className="flex items-center gap-1.5 font-semibold text-zinc-200">
               <Cloud className="w-3.5 h-3.5 text-emerald-400" />
-              <span>{hasCloud ? "Nube Drive activa" : "Modo solo local"}</span>
+              <span>Respaldo automático activo</span>
             </div>
             <p className="leading-relaxed">
-              {hasCloud
-                ? "Respalda tus proyectos en Drive para continuar editando y exportar desde cualquier computadora."
-                : "Conecta tu clave de Modal en Ajustes para sincronizar tus ediciones en Google Drive."}
+              Tus ediciones se guardan automáticamente para que puedas continuar y
+              exportar desde cualquier computadora.
             </p>
           </div>
         </aside>

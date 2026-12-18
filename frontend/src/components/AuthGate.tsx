@@ -1,24 +1,20 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowRight,
-  Cloud,
-  Eye,
-  EyeOff,
-  KeyRound,
   Loader2,
   Moon,
-  Server,
   Settings,
   ShieldCheck,
   Sun,
 } from "lucide-react";
 import { useEditorStore } from "../store/useEditorStore";
 import { usePreferencesStore } from "../store/usePreferencesStore";
-import { fetchDriveProjects } from "../services/api";
+import { DEFAULT_API_URL, fetchDriveProjects } from "../services/api";
 import { VieaLogo } from "./VieaLogo";
 
-const SESSION_KEY = "viea_session_unlocked_v1";
+const SESSION_KEY = "viea_session_unlocked_v2";
+const PIN_LENGTH = 5;
 
 export function isSessionUnlocked(): boolean {
   try {
@@ -60,59 +56,103 @@ export function AuthGate({
   onUnlocked: () => void;
   onOpenSettings: () => void;
 }) {
-  const { connection, setConnection } = useEditorStore();
+  const { setConnection } = useEditorStore();
   const { theme, setTheme } = usePreferencesStore();
 
-  const [apiUrl, setApiUrl] = useState(
-    connection.apiUrl || import.meta.env.VITE_API_URL || ""
-  );
-  const [secret, setSecret] = useState(connection.appSecret || "");
-  const [showKey, setShowKey] = useState(false);
-  const [showServer, setShowServer] = useState(!apiUrl);
+  const [digits, setDigits] = useState<string[]>(Array(PIN_LENGTH).fill(""));
   const [remember, setRemember] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const inputRefs = useRef<Array<HTMLInputElement | null>>([]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanSecret = secret.trim();
-    const cleanUrl = apiUrl.trim().replace(/\/+$/, "");
+  useEffect(() => {
+    inputRefs.current[0]?.focus();
+  }, []);
 
-    if (!cleanSecret) {
-      setError("Ingresa tu clave de acceso para entrar a VIEA.");
-      return;
-    }
-
-    if (!cleanUrl) {
-      setError("Configura la URL del servidor Modal.");
-      setShowServer(true);
-      return;
-    }
-
+  const verifyPin = async (pin: string) => {
+    if (pin.length !== PIN_LENGTH || loading) return;
     setLoading(true);
     setError(null);
     try {
-      // Valida directamente contra Modal (requiere APP_SECRET correcto)
-      await fetchDriveProjects({ apiUrl: cleanUrl, appSecret: cleanSecret });
-      setConnection({ apiUrl: cleanUrl, appSecret: cleanSecret });
+      await fetchDriveProjects({ apiUrl: DEFAULT_API_URL, appSecret: pin });
+      setConnection({ apiUrl: DEFAULT_API_URL, appSecret: pin });
       setSessionUnlocked(remember);
       onUnlocked();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "No se pudo verificar la clave.";
+      const msg = err instanceof Error ? err.message : "";
       setError(
         msg.includes("401") || msg.toLowerCase().includes("inválida")
-          ? "Clave incorrecta. Verifica tu clave de acceso (APP_SECRET)."
-          : msg
+          ? "PIN incorrecto. Inténtalo de nuevo."
+          : "No se pudo verificar el PIN. Reintenta en un momento."
       );
+      setDigits(Array(PIN_LENGTH).fill(""));
+      setTimeout(() => inputRefs.current[0]?.focus(), 30);
     } finally {
       setLoading(false);
     }
   };
 
-  const handleLocalMode = () => {
-    setSessionUnlocked(false);
-    onUnlocked();
+  const handleDigitChange = (idx: number, raw: string) => {
+    const clean = raw.replace(/\D/g, "");
+    if (!clean) {
+      const next = [...digits];
+      next[idx] = "";
+      setDigits(next);
+      return;
+    }
+
+    // Si pegó varios dígitos
+    if (clean.length > 1) {
+      const next = Array(PIN_LENGTH).fill("");
+      for (let i = 0; i < PIN_LENGTH && i < clean.length; i++) {
+        next[i] = clean[i];
+      }
+      setDigits(next);
+      const joined = next.join("");
+      if (joined.length === PIN_LENGTH) {
+        verifyPin(joined);
+      } else {
+        inputRefs.current[Math.min(clean.length, PIN_LENGTH - 1)]?.focus();
+      }
+      return;
+    }
+
+    const next = [...digits];
+    next[idx] = clean;
+    setDigits(next);
+    setError(null);
+
+    if (idx < PIN_LENGTH - 1) {
+      inputRefs.current[idx + 1]?.focus();
+    } else {
+      const joined = next.join("");
+      if (joined.length === PIN_LENGTH) {
+        verifyPin(joined);
+      }
+    }
   };
+
+  const handleKeyDown = (idx: number, e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Backspace" && !digits[idx] && idx > 0) {
+      inputRefs.current[idx - 1]?.focus();
+    } else if (e.key === "ArrowLeft" && idx > 0) {
+      inputRefs.current[idx - 1]?.focus();
+    } else if (e.key === "ArrowRight" && idx < PIN_LENGTH - 1) {
+      inputRefs.current[idx + 1]?.focus();
+    }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const pin = digits.join("");
+    if (pin.length < PIN_LENGTH) {
+      setError("Ingresa los 5 dígitos de tu PIN.");
+      return;
+    }
+    verifyPin(pin);
+  };
+
+  const pinComplete = digits.every((d) => d.length === 1);
 
   return (
     <div className="h-screen w-screen bg-zinc-950 text-zinc-100 flex flex-col overflow-y-auto relative">
@@ -127,13 +167,12 @@ export function AuthGate({
 
       {/* Barra superior rápida */}
       <header className="relative z-10 px-6 py-4 flex items-center justify-between">
-        <VieaLogo size="md" subtitle="Estudio de Video en la Nube" />
+        <VieaLogo size="md" subtitle="Estudio de Video" />
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
             className="inline-flex items-center gap-1.5 text-xs bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 px-3 py-1.5 rounded-xl transition cursor-pointer"
-            title="Cambiar entre modo oscuro y modo claro"
           >
             {theme === "dark" ? (
               <>
@@ -158,9 +197,9 @@ export function AuthGate({
         </div>
       </header>
 
-      {/* Tarjeta central de acceso */}
+      {/* Tarjeta central minimalista con PIN de 5 dígitos */}
       <main className="relative z-10 flex-1 flex items-center justify-center p-4">
-        <div className="w-full max-w-md rounded-3xl border border-zinc-800/90 bg-zinc-950/95 backdrop-blur-md p-7 shadow-2xl space-y-6">
+        <div className="w-full max-w-sm rounded-3xl border border-zinc-800/90 bg-zinc-950/95 backdrop-blur-md p-7 shadow-2xl space-y-6">
           <div className="text-center space-y-3">
             <div className="flex justify-center">
               <VieaLogo size="lg" showWordmark={false} />
@@ -169,74 +208,40 @@ export function AuthGate({
               <h1 className="text-xl font-black tracking-tight text-zinc-100">
                 Bienvenido a VIEA
               </h1>
-              <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
-                Ingresa tu clave privada para acceder a tus proyectos guardados, continuar
-                tus ediciones y renderizar desde cualquier dispositivo.
+              <p className="text-xs text-zinc-400 mt-1">
+                Ingresa tu PIN de 5 dígitos para continuar
               </p>
             </div>
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-zinc-300 flex items-center gap-1.5">
-                <KeyRound className="w-3.5 h-3.5 text-cyan-400" />
-                Clave de acceso
-              </label>
-              <div className="relative">
+          <form onSubmit={handleSubmit} className="space-y-5">
+            {/* 5 casillas de PIN */}
+            <div className="flex items-center justify-center gap-2.5">
+              {digits.map((digit, idx) => (
                 <input
-                  type={showKey ? "text" : "password"}
-                  autoFocus
-                  value={secret}
-                  onChange={(e) => setSecret(e.target.value)}
-                  placeholder="Ingresa tu clave secreta..."
-                  className="w-full bg-zinc-900 border border-zinc-800 focus:border-cyan-400 rounded-xl pl-3.5 pr-10 py-2.5 text-sm text-zinc-100 outline-none transition"
+                  key={idx}
+                  ref={(el) => {
+                    inputRefs.current[idx] = el;
+                  }}
+                  type="password"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={PIN_LENGTH}
+                  value={digit}
+                  disabled={loading}
+                  onChange={(e) => handleDigitChange(idx, e.target.value)}
+                  onKeyDown={(e) => handleKeyDown(idx, e)}
+                  className={`w-12 h-14 text-center text-xl font-bold rounded-2xl bg-zinc-900 border outline-none transition ${
+                    digit
+                      ? "border-cyan-400 text-zinc-100 ring-1 ring-cyan-400/40"
+                      : "border-zinc-800 text-zinc-100 focus:border-cyan-400"
+                  }`}
+                  aria-label={`Dígito ${idx + 1} del PIN`}
                 />
-                <button
-                  type="button"
-                  onClick={() => setShowKey((v) => !v)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-zinc-100 cursor-pointer"
-                  title={showKey ? "Ocultar clave" : "Mostrar clave"}
-                >
-                  {showKey ? (
-                    <EyeOff className="w-4 h-4" />
-                  ) : (
-                    <Eye className="w-4 h-4" />
-                  )}
-                </button>
-              </div>
+              ))}
             </div>
 
-            {showServer ? (
-              <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-zinc-300 flex items-center gap-1.5">
-                  <Server className="w-3.5 h-3.5 text-indigo-400" />
-                  Servidor Cloud (Modal)
-                </label>
-                <input
-                  type="url"
-                  value={apiUrl}
-                  onChange={(e) => setApiUrl(e.target.value)}
-                  placeholder="https://...modal.run"
-                  className="w-full bg-zinc-900 border border-zinc-800 focus:border-cyan-400 rounded-xl px-3.5 py-2 text-xs text-zinc-100 outline-none"
-                />
-              </div>
-            ) : (
-              <div className="flex items-center justify-between text-[11px] text-zinc-400 bg-zinc-900/60 border border-zinc-800/80 rounded-xl px-3 py-2">
-                <span className="inline-flex items-center gap-1.5 truncate">
-                  <Cloud className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                  <span className="truncate">Nube Modal + Google Drive conectada</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setShowServer(true)}
-                  className="text-cyan-400 hover:underline shrink-0 ml-2 cursor-pointer"
-                >
-                  Cambiar URL
-                </button>
-              </div>
-            )}
-
-            <label className="flex items-center gap-2 text-xs text-zinc-400 cursor-pointer select-none">
+            <label className="flex items-center justify-center gap-2 text-xs text-zinc-400 cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={remember}
@@ -247,21 +252,21 @@ export function AuthGate({
             </label>
 
             {error && (
-              <div className="flex items-start gap-2 text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-xl p-3">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="flex items-center justify-center gap-2 text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-xl p-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0" />
                 <span>{error}</span>
               </div>
             )}
 
             <button
               type="submit"
-              disabled={loading}
-              className="w-full viea-btn-primary inline-flex items-center justify-center gap-2 text-sm font-bold py-3 rounded-xl transition cursor-pointer disabled:opacity-50 shadow-lg"
+              disabled={loading || !pinComplete}
+              className="w-full viea-btn-primary inline-flex items-center justify-center gap-2 text-sm font-bold py-3 rounded-xl transition cursor-pointer disabled:opacity-40 shadow-lg"
             >
               {loading ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Verificando acceso...</span>
+                  <span>Entrando...</span>
                 </>
               ) : (
                 <>
@@ -272,17 +277,6 @@ export function AuthGate({
               )}
             </button>
           </form>
-
-          <div className="pt-2 border-t border-zinc-800/80 flex items-center justify-between text-[11px] text-zinc-500">
-            <span>¿Solo quieres probar sin nube?</span>
-            <button
-              type="button"
-              onClick={handleLocalMode}
-              className="text-zinc-300 hover:text-cyan-400 font-medium cursor-pointer"
-            >
-              Entrar en modo local →
-            </button>
-          </div>
         </div>
       </main>
     </div>
