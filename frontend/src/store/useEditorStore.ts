@@ -4,9 +4,12 @@ import {
   AudioClip,
   AudioTrackId,
   ConnectionSettings,
+  ExportBitrateProfile,
+  ExportQuality,
   FilterPresetId,
   ImageOverlay,
   MediaAsset,
+  QualityPresetId,
   SidebarTab,
   TextOverlay,
   TimelineClip,
@@ -205,6 +208,7 @@ interface EditorState {
 
   updateClip: (id: string, patch: Partial<TimelineClip>, recordHistory?: boolean) => void;
   applyFilterPreset: (clipId: string, preset: FilterPresetId) => void;
+  applyQualityPreset: (clipId: string, preset: QualityPresetId) => void;
   extractAudioFromClip: (clipId: string) => void;
   applySpeechSegmentsToClip: (
     clipId: string,
@@ -246,7 +250,8 @@ interface EditorState {
   redo: () => void;
   exportProjectPayload: (opts?: {
     exportFormat?: "mp4" | "mp3";
-    exportQuality?: "720p" | "1080p";
+    exportQuality?: ExportQuality;
+    exportBitrate?: ExportBitrateProfile;
     fps?: number;
   }) => TimelineProjectPayload;
 }
@@ -386,6 +391,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
             ...c,
             zoomEnd: c.zoomEnd ?? c.scale ?? 1,
             voiceEnhance: Boolean(c.voiceEnhance),
+            qualityPreset: c.qualityPreset ?? "none",
+            sharpness: c.sharpness ?? 0,
+            denoise: c.denoise ?? 0,
             previewUrl: url,
             thumbnailUrl: thumbById.get(c.sourceId) || c.thumbnailUrl,
           };
@@ -567,6 +575,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           volume: c.volume ?? 1,
           muted: Boolean(c.muted),
           voiceEnhance: Boolean(c.voiceEnhance),
+          qualityPreset: c.qualityPreset ?? "none",
+          sharpness: c.sharpness ?? 0,
+          denoise: c.denoise ?? 0,
           speed: c.speed ?? 1,
           reverse: Boolean(c.reverse),
           cropTop: c.cropTop ?? 0,
@@ -831,6 +842,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         volume: 1,
         muted: false,
         voiceEnhance: false,
+        qualityPreset: "none",
+        sharpness: 0,
+        denoise: 0,
         speed: 1,
         reverse: false,
         cropTop: 0,
@@ -1099,6 +1113,31 @@ export const useEditorStore = create<EditorState>((set, get) => ({
                 hue: p.hue,
                 sepia: p.sepia,
                 vignette: p.vignette,
+              }
+            : c
+        ),
+      };
+    }),
+
+  applyQualityPreset: (clipId, preset) =>
+    set((state) => {
+      const map: Record<QualityPresetId, { sharpness: number; denoise: number }> = {
+        none: { sharpness: 0, denoise: 0 },
+        hd_sharp: { sharpness: 0.45, denoise: 0.1 },
+        denoise_lowlight: { sharpness: 0.25, denoise: 0.65 },
+        ultra_detail: { sharpness: 0.72, denoise: 0.25 },
+        anime_crisp: { sharpness: 0.6, denoise: 0.45 },
+      };
+      const cfg = map[preset];
+      return {
+        ...pushHistory(state),
+        clips: state.clips.map((c) =>
+          c.id === clipId
+            ? {
+                ...c,
+                qualityPreset: preset,
+                sharpness: cfg.sharpness,
+                denoise: cfg.denoise,
               }
             : c
         ),
@@ -1572,12 +1611,13 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       tracks,
     } = get();
     return {
-      version: 4,
+      version: 5,
       projectName,
       aspectRatio,
       fps: opts?.fps ?? fps,
       exportFormat: opts?.exportFormat ?? "mp4",
       exportQuality: opts?.exportQuality ?? "1080p",
+      exportBitrate: opts?.exportBitrate ?? "high",
       clips: clips.map((c) => ({
         id: c.id,
         sourceId: c.sourceId,
@@ -1587,6 +1627,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         volume: Number(c.volume.toFixed(2)),
         muted: c.muted || tracks.V1.muted,
         voiceEnhance: Boolean(c.voiceEnhance),
+        qualityPreset: c.qualityPreset ?? "none",
+        sharpness: Number((c.sharpness ?? 0).toFixed(2)),
+        denoise: Number((c.denoise ?? 0).toFixed(2)),
         speed: Number(c.speed.toFixed(2)),
         reverse: c.reverse,
         cropTop: c.cropTop,

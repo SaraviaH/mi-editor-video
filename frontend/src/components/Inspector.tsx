@@ -32,6 +32,7 @@ import {
   Type,
   Volume2,
   VolumeX,
+  Wand2,
 } from "lucide-react";
 import {
   getAudioClipDuration,
@@ -39,7 +40,7 @@ import {
   getVideoOverlayDuration,
   useEditorStore,
 } from "../store/useEditorStore";
-import { FilterPresetId, TransitionType } from "../types/editor";
+import { FilterPresetId, QualityPresetId, TransitionType } from "../types/editor";
 import { detectSpeechSegmentsLocally, FILTER_PRESETS } from "../utils/media";
 import { getMediaBlob } from "../storage/localDb";
 import {
@@ -78,6 +79,7 @@ export function Inspector() {
     selectedOverlayId,
     updateClip,
     applyFilterPreset,
+    applyQualityPreset,
     extractAudioFromClip,
     applySpeechSegmentsToClip,
     addSubtitlesBatch,
@@ -280,6 +282,96 @@ export function Inspector() {
                 </div>
               )}
             </div>
+
+            {/* SECCIÓN 0: MEJORA DE CALIDAD EXTRA (HD+ / CAS / DENOISE) */}
+            <AccordionSection
+              title="Mejora de Calidad Extra (HD+)"
+              icon={<Wand2 className="w-3.5 h-3.5 text-emerald-400" />}
+              defaultOpen={true}
+              action={
+                <button
+                  onClick={() => applyQualityPreset(clip.id, "none")}
+                  className="inline-flex items-center gap-1 text-[10px] text-zinc-400 hover:text-emerald-300 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" /> Reset
+                </button>
+              }
+            >
+              <p className="text-[10px] text-zinc-400 leading-relaxed">
+                Aplica nitidez adaptativa (CAS) y limpieza de ruido en la nube para recuperar
+                detalle en grabaciones comprimidas o con poca luz.
+              </p>
+
+              <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                {(
+                  [
+                    { id: "none", label: "Original", desc: "Sin mejora" },
+                    { id: "hd_sharp", label: "Nitidez HD", desc: "Bordes limpios" },
+                    { id: "denoise_lowlight", label: "Poca Luz", desc: "Quita grano" },
+                    { id: "ultra_detail", label: "Ultra Detalle", desc: "Máx. claridad" },
+                    { id: "anime_crisp", label: "Anime / Dibujo", desc: "Líneas y color" },
+                  ] as Array<{ id: QualityPresetId; label: string; desc: string }>
+                ).map((preset) => {
+                  const active = (clip.qualityPreset ?? "none") === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      onClick={() => applyQualityPreset(clip.id, preset.id)}
+                      className={`text-left px-2 py-1.5 rounded-lg border transition cursor-pointer ${
+                        active
+                          ? "bg-emerald-500/20 border-emerald-400 text-emerald-200"
+                          : "bg-zinc-900/80 border-zinc-800 text-zinc-300 hover:bg-zinc-800"
+                      }`}
+                    >
+                      <div className="font-semibold leading-tight">{preset.label}</div>
+                      <div className="text-[9px] text-zinc-400 mt-0.5">{preset.desc}</div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="space-y-2 pt-1 border-t border-zinc-800/60">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-zinc-400">Nitidez adaptativa (CAS)</span>
+                    <span className="font-mono text-emerald-400">
+                      {Math.round((clip.sharpness ?? 0) * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={Math.round((clip.sharpness ?? 0) * 100)}
+                    onChange={(e) =>
+                      updateClip(clip.id, { sharpness: Number(e.target.value) / 100 })
+                    }
+                    className="w-full accent-emerald-400"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-zinc-400">Reducción de ruido (Denoise)</span>
+                    <span className="font-mono text-cyan-400">
+                      {Math.round((clip.denoise ?? 0) * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={Math.round((clip.denoise ?? 0) * 100)}
+                    onChange={(e) =>
+                      updateClip(clip.id, { denoise: Number(e.target.value) / 100 })
+                    }
+                    className="w-full accent-cyan-400"
+                  />
+                </div>
+              </div>
+            </AccordionSection>
 
             {/* SECCIÓN 1: RECORTE, TRANSFORMAR Y KEYFRAMES */}
             <AccordionSection

@@ -29,6 +29,34 @@ ASPECT_DIMENSIONS_720: dict[str, tuple[int, int]] = {
     "1:1": (720, 720),
 }
 
+ASPECT_DIMENSIONS_2K: dict[str, tuple[int, int]] = {
+    "16:9": (2560, 1440),
+    "9:16": (1440, 2560),
+    "1:1": (1440, 1440),
+}
+
+ASPECT_DIMENSIONS_4K: dict[str, tuple[int, int]] = {
+    "16:9": (3840, 2160),
+    "9:16": (2160, 3840),
+    "1:1": (2160, 2160),
+}
+
+QUALITY_DIMS: dict[str, dict[str, tuple[int, int]]] = {
+    "720p": ASPECT_DIMENSIONS_720,
+    "1080p": ASPECT_DIMENSIONS_1080,
+    "2k": ASPECT_DIMENSIONS_2K,
+    "4k": ASPECT_DIMENSIONS_4K,
+}
+
+QUALITY_FONT_SCALE: dict[str, float] = {
+    "720p": 0.67,
+    "1080p": 1.0,
+    "2k": 1.33,
+    "4k": 2.0,
+}
+
+LANCZOS_FLAGS = "flags=lanczos+accurate_rnd+full_chroma_int"
+
 FONT_MAP: dict[str, str] = {
     "sans": "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "serif": "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
@@ -295,12 +323,12 @@ def _build_video_filters(
 
     if fit_mode == "cover":
         filters.append(
-            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"scale={width}:{height}:force_original_aspect_ratio=increase:{LANCZOS_FLAGS},"
             f"crop={width}:{height}"
         )
     else:
         filters.append(
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease:{LANCZOS_FLAGS},"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
         )
 
@@ -312,7 +340,7 @@ def _build_video_filters(
         frames = max(2, int(round(clip_dur * fps)))
         dz = (z1 - z0) / frames
         filters.append(
-            f"scale={width*2}:{height*2},"
+            f"scale={width*2}:{height*2}:{LANCZOS_FLAGS},"
             f"zoompan=z='{z0:.4f}+on*{dz:.6f}':"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps={fps}"
         )
@@ -324,11 +352,35 @@ def _build_video_filters(
             oy = int(round((zh - height) / 2 - pos_y * height))
             ox = max(0, min(zw - width, ox))
             oy = max(0, min(zh - height, oy))
-            filters.append(f"scale={zw}:{zh},crop={width}:{height}:{ox}:{oy}")
+            filters.append(f"scale={zw}:{zh}:{LANCZOS_FLAGS},crop={width}:{height}:{ox}:{oy}")
         else:
             px = max(0, min(width - zw, int(round((width - zw) / 2 + pos_x * width))))
             py = max(0, min(height - zh, int(round((height - zh) / 2 + pos_y * height))))
-            filters.append(f"scale={zw}:{zh},pad={width}:{height}:{px}:{py}:black")
+            filters.append(f"scale={zw}:{zh}:{LANCZOS_FLAGS},pad={width}:{height}:{px}:{py}:black")
+
+    # 3.5 Mejora de Calidad Extra (Reducción de ruido hqdn3d + Nitidez adaptativa CAS + micro-contraste)
+    quality_preset = str(clip.get("qualityPreset", "none")).lower()
+    sharpness = max(0.0, min(1.0, float(clip.get("sharpness", 0.0))))
+    denoise = max(0.0, min(1.0, float(clip.get("denoise", 0.0))))
+
+    if denoise > 0.02:
+        ls = round(denoise * 6.0, 2)
+        cs = round(denoise * 4.5, 2)
+        lt = round(denoise * 7.5, 2)
+        ct = round(denoise * 5.5, 2)
+        filters.append(f"hqdn3d={ls}:{cs}:{lt}:{ct}")
+
+    if quality_preset == "denoise_lowlight":
+        filters.append("eq=gamma=1.08:contrast=1.04:saturation=1.03")
+    elif quality_preset == "ultra_detail":
+        filters.append("eq=contrast=1.05:saturation=1.06")
+    elif quality_preset == "anime_crisp":
+        filters.append("eq=contrast=1.07:saturation=1.14")
+
+    if sharpness > 0.02:
+        # CAS (Contrast Adaptive Sharpening): realza bordes sin halos artificiales
+        cas_strength = round(min(1.0, sharpness * 0.92), 3)
+        filters.append(f"cas=strength={cas_strength}")
 
     # 4. Color Pro, Hue, Sepia, Blur, Viñeta
     brightness = max(-0.5, min(0.5, float(clip.get("brightness", 0.0))))
@@ -390,13 +442,14 @@ def render_timeline(
     overlays = timeline.get("overlays", [])
 
     export_format = str(timeline.get("exportFormat", "mp4")).lower()  # "mp4" | "mp3"
-    quality = str(timeline.get("exportQuality", "1080p")).lower()  # "720p" | "1080p"
+    quality = str(timeline.get("exportQuality", "1080p")).lower()  # "720p" | "1080p" | "2k" | "4k"
+    bitrate_profile = str(timeline.get("exportBitrate", "high")).lower()  # "standard" | "high" | "master"
 
     if not clips and export_format != "mp3":
         raise ValueError("El timeline no contiene clips de video para renderizar.")
 
     aspect = timeline.get("aspectRatio", "16:9")
-    dims_map = ASPECT_DIMENSIONS_720 if quality == "720p" else ASPECT_DIMENSIONS_1080
+    dims_map = QUALITY_DIMS.get(quality, ASPECT_DIMENSIONS_1080)
     width, height = dims_map.get(aspect, (1920, 1080))
     fps = int(timeline.get("fps", 30))
 
@@ -600,7 +653,7 @@ def render_timeline(
         filter_parts.append(
             f"[{idx}:v]trim=start={v_start:.4f}:end={v_end:.4f},"
             f"setpts=PTS-STARTPTS+{tl_start:.4f}/TB,fps={fps},"
-            f"scale={target_w}:-2,format=rgba{chroma_part},"
+            f"scale={target_w}:-2:{LANCZOS_FLAGS},format=rgba{chroma_part},"
             f"colorchannelmixer=aa={alpha:.3f}[{ov_lbl}]"
         )
         filter_parts.append(
@@ -625,7 +678,7 @@ def render_timeline(
         img_lbl = f"img{m}"
         next_v = f"vimg{m}"
         filter_parts.append(
-            f"[{idx}:v]scale={target_w}:-1,format=rgba,colorchannelmixer=aa={alpha:.3f}[{img_lbl}]"
+            f"[{idx}:v]scale={target_w}:-1:{LANCZOS_FLAGS},format=rgba,colorchannelmixer=aa={alpha:.3f}[{img_lbl}]"
         )
         filter_parts.append(
             f"[{last_v}][{img_lbl}]overlay="
@@ -642,8 +695,8 @@ def render_timeline(
         t_start = max(0.0, float(ov.get("startTime", 0.0)))
         t_end = max(t_start + 0.1, float(ov.get("endTime", total_duration)))
         font_size = int(ov.get("fontSize", 54))
-        if quality == "720p":
-            font_size = max(18, int(round(font_size * 0.67)))
+        font_scale = QUALITY_FONT_SCALE.get(quality, 1.0)
+        font_size = max(18, int(round(font_size * font_scale)))
         color = str(ov.get("color", "#FFFFFF"))
         font_family = str(ov.get("fontFamily", "sans"))
         font_path = FONT_MAP.get(font_family, FONT_MAP["sans"])
@@ -668,11 +721,30 @@ def render_timeline(
 
     filter_complex = ";".join(filter_parts)
     use_gpu = _supports_nvenc()
-    v_codec = (
-        ["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "21", "-b:v", "0"]
-        if use_gpu
-        else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
-    )
+    if bitrate_profile == "master":
+        v_codec = (
+            ["-c:v", "h264_nvenc", "-preset", "p7", "-cq", "15", "-b:v", "0"]
+            if use_gpu
+            else ["-c:v", "libx264", "-preset", "slow", "-crf", "15"]
+        )
+        audio_bitrate = "320k"
+        profile_label = "Master"
+    elif bitrate_profile == "standard":
+        v_codec = (
+            ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "22", "-b:v", "0"]
+            if use_gpu
+            else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"]
+        )
+        audio_bitrate = "192k"
+        profile_label = "Estándar"
+    else:
+        v_codec = (
+            ["-c:v", "h264_nvenc", "-preset", "p6", "-cq", "18", "-b:v", "0"]
+            if use_gpu
+            else ["-c:v", "libx264", "-preset", "medium", "-crf", "18"]
+        )
+        audio_bitrate = "256k"
+        profile_label = "Alta"
 
     cmd = [
         "ffmpeg",
@@ -688,10 +760,16 @@ def render_timeline(
         *v_codec,
         "-pix_fmt",
         "yuv420p",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
         "-c:a",
         "aac",
         "-b:a",
-        "192k",
+        audio_bitrate,
         "-movflags",
         "+faststart",
         "-progress",
@@ -701,7 +779,10 @@ def render_timeline(
     ]
 
     if progress_callback:
-        progress_callback(20, f"Renderizando {quality} {fps}fps con {'GPU NVIDIA' if use_gpu else '4 vCPU'}...")
+        progress_callback(
+            20,
+            f"Renderizando {quality.upper()} · {profile_label} ({fps}fps) con {'GPU NVIDIA' if use_gpu else '4 vCPU'}...",
+        )
 
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1

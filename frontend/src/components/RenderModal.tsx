@@ -11,7 +11,11 @@ import {
 } from "lucide-react";
 import { useEditorStore } from "../store/useEditorStore";
 import { fetchJobStatus, requestCloudRender } from "../services/api";
-import { CloudJobStatus } from "../types/editor";
+import {
+  CloudJobStatus,
+  ExportBitrateProfile,
+  ExportQuality,
+} from "../types/editor";
 
 export function RenderModal({
   onClose,
@@ -35,7 +39,8 @@ export function RenderModal({
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [exportFormat, setExportFormat] = useState<"mp4" | "mp3">("mp4");
-  const [exportQuality, setExportQuality] = useState<"1080p" | "720p">("1080p");
+  const [exportQuality, setExportQuality] = useState<ExportQuality>("1080p");
+  const [exportBitrate, setExportBitrate] = useState<ExportBitrateProfile>("high");
   const [fps, setFps] = useState<30 | 60>(30);
 
   const hasLocalOnly =
@@ -74,6 +79,7 @@ export function RenderModal({
       const payload = exportProjectPayload({
         exportFormat,
         exportQuality,
+        exportBitrate,
         fps,
       });
       const jobId = await requestCloudRender(connection, payload);
@@ -85,7 +91,7 @@ export function RenderModal({
         message:
           exportFormat === "mp3"
             ? "Preparando mezcla de audio MP3 (320k) en Modal..."
-            : `Despertando servidor cloud (${exportQuality} ${fps}fps) en Modal...`,
+            : `Despertando servidor cloud (${exportQuality.toUpperCase()} · ${exportBitrate} · ${fps}fps) en Modal...`,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo iniciar el render.");
@@ -145,50 +151,95 @@ export function RenderModal({
           </div>
 
           {exportFormat === "mp4" && (
-            <div className="grid grid-cols-2 gap-2.5">
+            <div className="space-y-2.5">
               <div className="space-y-1">
                 <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                  Resolución
+                  Resolución (Escalado Lanczos HD)
                 </span>
-                <div className="grid grid-cols-2 gap-1">
-                  {(["1080p", "720p"] as const).map((q) => (
+                <div className="grid grid-cols-4 gap-1">
+                  {(
+                    [
+                      { id: "720p", label: "720p" },
+                      { id: "1080p", label: "1080p HD" },
+                      { id: "2k", label: "2K QHD" },
+                      { id: "4k", label: "4K UHD" },
+                    ] as Array<{ id: ExportQuality; label: string }>
+                  ).map((q) => (
                     <button
-                      key={q}
-                      onClick={() => setExportQuality(q)}
+                      key={q.id}
+                      onClick={() => setExportQuality(q.id)}
                       disabled={Boolean(job && job.status !== "error")}
                       className={`text-[11px] py-1.5 rounded-md border transition cursor-pointer ${
-                        exportQuality === q
+                        exportQuality === q.id
                           ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 font-semibold"
                           : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
                       }`}
                     >
-                      {q === "1080p" ? "1080p HD" : "720p Ráp."}
+                      {q.label}
                     </button>
                   ))}
                 </div>
               </div>
 
-              <div className="space-y-1">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                  Fluidez (FPS)
-                </span>
-                <div className="grid grid-cols-2 gap-1">
-                  {([30, 60] as const).map((rate) => (
-                    <button
-                      key={rate}
-                      onClick={() => setFps(rate)}
-                      disabled={Boolean(job && job.status !== "error")}
-                      className={`text-[11px] py-1.5 rounded-md border transition cursor-pointer ${
-                        fps === rate
-                          ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 font-semibold"
-                          : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
-                      }`}
-                    >
-                      {rate} fps
-                    </button>
-                  ))}
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Calidad / Bitrate
+                  </span>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: "standard", label: "Rápida" },
+                        { id: "high", label: "Alta" },
+                        { id: "master", label: "Master" },
+                      ] as Array<{ id: ExportBitrateProfile; label: string }>
+                    ).map((b) => (
+                      <button
+                        key={b.id}
+                        onClick={() => setExportBitrate(b.id)}
+                        disabled={Boolean(job && job.status !== "error")}
+                        className={`text-[10px] py-1.5 rounded-md border transition cursor-pointer ${
+                          exportBitrate === b.id
+                            ? b.id === "master"
+                              ? "bg-emerald-500/20 border-emerald-400 text-emerald-200 font-semibold"
+                              : "bg-cyan-500/20 border-cyan-400 text-cyan-200 font-semibold"
+                            : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {b.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Fluidez (FPS)
+                  </span>
+                  <div className="grid grid-cols-2 gap-1">
+                    {([30, 60] as const).map((rate) => (
+                      <button
+                        key={rate}
+                        onClick={() => setFps(rate)}
+                        disabled={Boolean(job && job.status !== "error")}
+                        className={`text-[11px] py-1.5 rounded-md border transition cursor-pointer ${
+                          fps === rate
+                            ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 font-semibold"
+                            : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {rate} fps
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
+              {exportBitrate === "master" && (
+                <p className="text-[10px] text-emerald-300/90 bg-emerald-500/10 border border-emerald-500/25 rounded-md px-2 py-1">
+                  Modo Master: compresión CRF 15 + BT.709 + audio 320 kbps para conservar
+                  el máximo detalle al subir a YouTube o TikTok.
+                </p>
+              )}
             </div>
           )}
         </div>
@@ -201,7 +252,13 @@ export function RenderModal({
             <span className="text-zinc-500">Salida:</span>{" "}
             {exportFormat === "mp3"
               ? "Audio MP3 320 kbps (Estudio)"
-              : `${aspectRatio} · ${exportQuality} · ${fps} fps (H.264)`}
+              : `${aspectRatio} · ${exportQuality.toUpperCase()} · ${
+                  exportBitrate === "master"
+                    ? "Master CRF 15"
+                    : exportBitrate === "high"
+                      ? "Alta CRF 18"
+                      : "Estándar"
+                } · ${fps} fps`}
           </p>
           <p>
             <span className="text-zinc-500">Contenido:</span> {clips.length} V1 ·{" "}

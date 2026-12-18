@@ -456,13 +456,34 @@ export function VideoPreview() {
     const tx = clip.posX + transX;
     const ty = clip.posY;
 
+    const qPreset = clip.qualityPreset ?? "none";
+    const sharpAmt = clip.sharpness ?? 0;
+    const extraContrast =
+      qPreset === "denoise_lowlight"
+        ? 1.04
+        : qPreset === "ultra_detail"
+          ? 1.05
+          : qPreset === "anime_crisp"
+            ? 1.07
+            : 1.0;
+    const extraSat =
+      qPreset === "denoise_lowlight"
+        ? 1.03
+        : qPreset === "ultra_detail"
+          ? 1.06
+          : qPreset === "anime_crisp"
+            ? 1.14
+            : 1.0;
+    const extraBright = qPreset === "denoise_lowlight" ? 0.05 : 0;
+
     const filterStr = [
-      `brightness(${(1 + clip.brightness).toFixed(2)})`,
-      `contrast(${clip.contrast.toFixed(2)})`,
-      `saturate(${clip.saturation.toFixed(2)})`,
+      `brightness(${(1 + clip.brightness + extraBright).toFixed(2)})`,
+      `contrast(${(clip.contrast * extraContrast).toFixed(2)})`,
+      `saturate(${(clip.saturation * extraSat).toFixed(2)})`,
       Math.abs(clip.hue) > 0.5 ? `hue-rotate(${clip.hue}deg)` : "",
       clip.sepia > 0.02 ? `sepia(${clip.sepia.toFixed(2)})` : "",
       clip.blur > 0.1 ? `blur(${clip.blur.toFixed(1)}px)` : "",
+      sharpAmt > 0.03 ? "url(#hd-sharpen-filter)" : "",
     ]
       .filter(Boolean)
       .join(" ");
@@ -475,14 +496,41 @@ export function VideoPreview() {
     };
   }
 
+  const liveSharpK = activeHit ? Math.min(0.6, (activeHit.clip.sharpness ?? 0) * 0.55) : 0;
+  const sharpKernel = `0 ${(-liveSharpK).toFixed(3)} 0 ${(-liveSharpK).toFixed(3)} ${(1 + 4 * liveSharpK).toFixed(3)} ${(-liveSharpK).toFixed(3)} 0 ${(-liveSharpK).toFixed(3)} 0`;
+  const hasQualityBoost = Boolean(
+    activeHit &&
+      ((activeHit.clip.qualityPreset && activeHit.clip.qualityPreset !== "none") ||
+        (activeHit.clip.sharpness ?? 0) > 0.02 ||
+        (activeHit.clip.denoise ?? 0) > 0.02)
+  );
+
   return (
     <section className="flex-1 flex flex-col bg-[#08080b] min-w-0 min-h-0">
+      {/* Filtro SVG de nitidez en tiempo real para vista previa HD+ */}
+      <svg width="0" height="0" className="absolute pointer-events-none" aria-hidden="true">
+        <defs>
+          <filter id="hd-sharpen-filter">
+            <feConvolveMatrix
+              order="3"
+              preserveAlpha="true"
+              kernelMatrix={sharpKernel}
+            />
+          </filter>
+        </defs>
+      </svg>
+
       <div className="h-10 border-b border-zinc-800/80 px-3 flex items-center justify-between text-[11px] shrink-0 gap-2 bg-[#0c0c10]">
         <div className="flex items-center gap-2 min-w-0">
           <span className="font-bold uppercase tracking-wider text-zinc-300">Lienzo</span>
           <span className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 font-mono text-[10px] text-cyan-400">
             {aspectRatio} · {fps}fps
           </span>
+          {hasQualityBoost && (
+            <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 font-mono text-[10px] text-emerald-300 font-semibold">
+              HD+
+            </span>
+          )}
           {playbackSpeed > 1 && isPlaying && (
             <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 font-mono text-[10px] text-amber-300">
               {playbackSpeed}x

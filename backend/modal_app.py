@@ -344,7 +344,7 @@ def web_api():
 
     from drive_client import DriveClient
 
-    api = FastAPI(title="Mi Editor de Video API", version="2.0.0")
+    api = FastAPI(title="Mi Editor de Video API", version="2.1.0")
     api.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -388,7 +388,7 @@ def web_api():
 
     @api.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"ok": True, "service": APP_NAME, "version": "2.0.0"}
+        return {"ok": True, "service": APP_NAME, "version": "2.1.0"}
 
     @api.get("/api/drive/files", dependencies=[Depends(verify_secret)])
     def list_drive_files() -> dict[str, Any]:

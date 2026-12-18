@@ -19,6 +19,14 @@ export type FilterPresetId =
   | "vivid"
   | "cold"
   | "dramatic";
+export type QualityPresetId =
+  | "none"
+  | "hd_sharp"
+  | "denoise_lowlight"
+  | "ultra_detail"
+  | "anime_crisp";
+export type ExportQuality = "720p" | "1080p" | "2k" | "4k";
+export type ExportBitrateProfile = "standard" | "high" | "master";
 
 export interface MediaAsset {
   id: string;
@@ -66,6 +74,10 @@ export interface TimelineClip {
   flipH: boolean;
   flipV: boolean;
   voiceEnhance: boolean;
+  // Mejora de Calidad Extra (HD+ / Denoise / CAS)
+  qualityPreset: QualityPresetId;
+  sharpness: number; // 0.0 .. 1.0
+  denoise: number; // 0.0 .. 1.0
   // Color & Efectos
   filterPreset: FilterPresetId;
   brightness: number; // -0.5 .. 0.5
@@ -173,7 +185,8 @@ export interface TimelineProjectPayload {
   aspectRatio: AspectRatio;
   fps: number;
   exportFormat?: "mp4" | "mp3";
-  exportQuality?: "720p" | "1080p";
+  exportQuality?: ExportQuality;
+  exportBitrate?: ExportBitrateProfile;
   clips: Array<{
     id: string;
     sourceId: string;
@@ -183,6 +196,9 @@ export interface TimelineProjectPayload {
     volume: number;
     muted: boolean;
     voiceEnhance: boolean;
+    qualityPreset: QualityPresetId;
+    sharpness: number;
+    denoise: number;
     speed: number;
     reverse: boolean;
     cropTop: number;
