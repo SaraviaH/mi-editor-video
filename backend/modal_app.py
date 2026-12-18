@@ -8,8 +8,6 @@ Incluye:
 - Sincronización nativa con Google Drive
 """
 
-from __future__ import annotations
-
 import os
 import tempfile
 import time
@@ -352,7 +350,7 @@ def web_api():
 
     from drive_client import DriveClient
 
-    api = FastAPI(title="Mi Editor de Video API", version="3.0.1")
+    api = FastAPI(title="Mi Editor de Video API", version="3.0.2")
     api.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -374,7 +372,7 @@ def web_api():
 
     @api.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"ok": True, "service": APP_NAME, "version": "3.0.1"}
+        return {"ok": True, "service": APP_NAME, "version": "3.0.2"}
 
     @api.get("/api/drive/files", dependencies=[Depends(verify_secret)])
     def list_drive_files() -> dict[str, Any]:
