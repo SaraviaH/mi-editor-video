@@ -18,13 +18,22 @@ export function RenderModal({
   onClose: () => void;
   onOpenSettings: () => void;
 }) {
-  const { clips, connection, exportProjectPayload, projectName, aspectRatio } =
-    useEditorStore();
+  const {
+    clips,
+    audioClips,
+    overlays,
+    connection,
+    exportProjectPayload,
+    projectName,
+    aspectRatio,
+  } = useEditorStore();
   const [job, setJob] = useState<CloudJobStatus | null>(null);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const hasLocalOnly = clips.some((c) => c.origin === "local");
+  const hasLocalOnly =
+    clips.some((c) => c.origin === "local") ||
+    audioClips.some((a) => a.origin === "local");
 
   useEffect(() => {
     if (!job || job.status === "done" || job.status === "error") return;
@@ -90,6 +99,10 @@ export function RenderModal({
             <span className="text-zinc-500">Formato:</span> {aspectRatio} (Full HD 30 fps)
           </p>
           <p>
+            <span className="text-zinc-500">Contenido:</span> {clips.length} video(s) ·{" "}
+            {audioClips.length} audio(s) · {overlays.length} texto(s)
+          </p>
+          <p>
             <span className="text-zinc-500">Destino:</span> Google Drive →{" "}
             <code className="text-cyan-300">MiEditorVideo/04_Renderizados/</code>
           </p>
@@ -99,8 +112,8 @@ export function RenderModal({
           <div className="flex items-start gap-2 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 p-3 rounded-lg">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
             <span>
-              Tu timeline contiene clips cargados con <strong>Prueba local</strong>. Para
-              renderizar en Modal, sube esos clips a{" "}
+              Tu timeline contiene archivos cargados localmente. Para renderizar con GPU
+              en Modal, conecta tu cuenta de Modal y súbelos a{" "}
               <code>MiEditorVideo/01_Originales</code> en Google Drive.
             </span>
           </div>

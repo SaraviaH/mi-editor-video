@@ -1,4 +1,11 @@
-"""Motor FFmpeg con aceleración GPU NVIDIA (h264_nvenc) y respaldo automático a CPU."""
+"""Motor FFmpeg con aceleración GPU NVIDIA (h264_nvenc) y respaldo automático a CPU.
+
+Soporta:
+- Pista de video con cortes, velocidad, color (brillo/contraste/saturación) y audio integrado
+- Pistas independientes de audio (música, voz, SFX) con posicionamiento exacto, volumen y fades
+- Capas de texto (drawtext)
+- Generación de proxies ligeros 480p para editar sin lag
+"""
 
 from __future__ import annotations
 
@@ -36,6 +43,7 @@ def probe_media(path: str) -> dict[str, Any]:
         "duration": round(duration, 3),
         "width": int(v_stream["width"]) if v_stream else 0,
         "height": int(v_stream["height"]) if v_stream else 0,
+        "has_video": v_stream is not None,
         "has_audio": a_stream is not None,
     }
 
@@ -90,10 +98,31 @@ def _escape_drawtext(text: str) -> str:
 
 
 def create_proxy(input_path: str, output_path: str) -> dict[str, Any]:
-    """Crea un proxy ultraligero 480p con keyframes cada 1s para editar sin lag."""
+    """Crea un proxy ultraligero 480p (o MP3 ligero si es solo audio) para editar sin lag."""
     meta = probe_media(input_path)
-    use_gpu = _supports_nvenc()
+    if not meta["has_video"]:
+        # Archivo de solo audio -> copiar/normalizar a AAC ligero en contenedor MP4/M4A
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-i",
+            input_path,
+            "-vn",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ac",
+            "2",
+            "-movflags",
+            "+faststart",
+            output_path,
+        ]
+        subprocess.run(cmd, check=True)
+        return {**meta, "encoder": "aac"}
 
+    use_gpu = _supports_nvenc()
     v_codec = (
         ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "30"]
         if use_gpu
@@ -133,22 +162,24 @@ def render_timeline(
     output_path: str,
     progress_callback: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Renderiza el timeline JSON sobre los videos ORIGINALES en alta calidad."""
+    """Renderiza el timeline JSON sobre los archivos ORIGINALES en alta calidad."""
     clips = timeline.get("clips", [])
+    audio_clips = timeline.get("audioClips", [])
     if not clips:
-        raise ValueError("El timeline no contiene clips para renderizar.")
+        raise ValueError("El timeline no contiene clips de video para renderizar.")
 
     overlays = timeline.get("overlays", [])
     aspect = timeline.get("aspectRatio", "16:9")
     width, height = ASPECT_DIMENSIONS.get(aspect, (1920, 1080))
     fps = int(timeline.get("fps", 30))
 
-    # Mapear cada archivo fuente único a un índice de input en FFmpeg
+    # Mapear cada archivo fuente único (video y audio) a un índice de input en FFmpeg
     unique_sources: list[str] = []
     source_idx: dict[str, int] = {}
     source_meta: dict[str, dict[str, Any]] = {}
-    for clip in clips:
-        sid = clip["sourceId"]
+
+    for item in [*clips, *audio_clips]:
+        sid = item["sourceId"]
         if sid not in source_idx:
             path = source_paths[sid]
             source_idx[sid] = len(unique_sources)
@@ -173,20 +204,27 @@ def render_timeline(
         speed = max(0.25, min(4.0, float(clip.get("speed", 1.0))))
         muted = bool(clip.get("muted", False))
         volume = 0.0 if muted else max(0.0, min(2.0, float(clip.get("volume", 1.0))))
+        brightness = max(-0.5, min(0.5, float(clip.get("brightness", 0.0))))
+        contrast = max(0.5, min(2.0, float(clip.get("contrast", 1.0))))
+        saturation = max(0.0, min(2.5, float(clip.get("saturation", 1.0))))
         clip_dur = (end - start) / speed
         total_duration += clip_dur
 
-        # Video: trim + velocidad + escalado sin deformar (letterbox negro)
+        color_filter = ""
+        if abs(brightness) > 0.005 or abs(contrast - 1.0) > 0.005 or abs(saturation - 1.0) > 0.005:
+            color_filter = (
+                f",eq=brightness={brightness:.3f}:contrast={contrast:.3f}:saturation={saturation:.3f}"
+            )
+
         v_chain = (
             f"[{idx}:v]trim=start={start:.4f}:end={end:.4f},"
             f"setpts=(PTS-STARTPTS)/{speed:.4f},"
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
-            f"setsar=1,fps={fps},format=yuv420p[v{i}]"
+            f"setsar=1,fps={fps}{color_filter},format=yuv420p[v{i}]"
         )
         filter_parts.append(v_chain)
 
-        # Audio: si el clip original tiene audio lo recorta; si no, genera silencio
         if source_meta[sid]["has_audio"] and volume > 0.0:
             a_chain = (
                 f"[{idx}:a]atrim=start={start:.4f}:end={end:.4f},"
@@ -204,9 +242,54 @@ def render_timeline(
 
     n_clips = len(clips)
     filter_parts.append(
-        f"{''.join(concat_inputs)}concat=n={n_clips}:v=1:a=1[vbase][aout]"
+        f"{''.join(concat_inputs)}concat=n={n_clips}:v=1:a=1[vbase][abase]"
     )
 
+    # Mezclar pistas independientes de audio (música, voz, SFX)
+    mix_labels = ["[abase]"]
+    for k, aclip in enumerate(audio_clips):
+        sid = aclip["sourceId"]
+        if not source_meta[sid]["has_audio"] or bool(aclip.get("muted", False)):
+            continue
+        idx = source_idx[sid]
+        a_start = max(0.0, float(aclip.get("sourceStart", 0.0)))
+        a_end = float(aclip.get("sourceEnd", source_meta[sid]["duration"]))
+        if a_end <= a_start:
+            continue
+        a_dur = a_end - a_start
+        vol = max(0.0, min(2.0, float(aclip.get("volume", 1.0))))
+        if vol <= 0.0:
+            continue
+        tl_start = max(0.0, float(aclip.get("timelineStart", 0.0)))
+        delay_ms = int(round(tl_start * 1000))
+        fade_in = max(0.0, min(a_dur / 2.0, float(aclip.get("fadeIn", 0.0))))
+        fade_out = max(0.0, min(a_dur / 2.0, float(aclip.get("fadeOut", 0.0))))
+
+        fade_parts = []
+        if fade_in > 0.01:
+            fade_parts.append(f"afade=t=in:st=0:d={fade_in:.3f}")
+        if fade_out > 0.01:
+            fade_out_start = max(0.0, a_dur - fade_out)
+            fade_parts.append(f"afade=t=out:st={fade_out_start:.3f}:d={fade_out:.3f}")
+        fade_str = ("," + ",".join(fade_parts)) if fade_parts else ""
+
+        lbl = f"ax{k}"
+        filter_parts.append(
+            f"[{idx}:a]atrim=start={a_start:.4f}:end={a_end:.4f},"
+            f"asetpts=PTS-STARTPTS,volume={vol:.3f}{fade_str},"
+            f"adelay={delay_ms}|{delay_ms},"
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{lbl}]"
+        )
+        mix_labels.append(f"[{lbl}]")
+
+    if len(mix_labels) > 1:
+        filter_parts.append(
+            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:dropout_transition=0:normalize=0[aout]"
+        )
+    else:
+        filter_parts.append("[abase]acopy[aout]")
+
+    # Capas de texto
     last_v = "vbase"
     for j, ov in enumerate(overlays):
         text = str(ov.get("text", "")).strip()
@@ -275,9 +358,9 @@ def render_timeline(
             try:
                 us = int(line.split("=", 1)[1])
                 ratio = min(1.0, max(0.0, (us / 1_000_000.0) / total_duration))
-                pct = int(20 + ratio * 65)  # 20% -> 85%
+                pct = int(20 + ratio * 65)
                 if progress_callback:
-                    progress_callback(pct, "Renderizando video en alta calidad...")
+                    progress_callback(pct, "Renderizando video + audio en alta calidad...")
             except ValueError:
                 pass
 

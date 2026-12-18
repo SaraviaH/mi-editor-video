@@ -4,6 +4,7 @@ import {
   MediaAsset,
   TimelineProjectPayload,
 } from "../types/editor";
+import { detectMediaKind, generateFallbackWaveform } from "../utils/media";
 
 const STORAGE_KEY = "mi_editor_connection_v1";
 
@@ -34,10 +35,14 @@ export function saveConnectionSettings(settings: ConnectionSettings): void {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(clean));
 }
 
-function buildHeaders(settings: ConnectionSettings): HeadersInit {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
+function buildHeaders(
+  settings: ConnectionSettings,
+  includeJsonContentType = true
+): HeadersInit {
+  const headers: Record<string, string> = {};
+  if (includeJsonContentType) {
+    headers["Content-Type"] = "application/json";
+  }
   if (settings.appSecret) {
     headers["X-App-Secret"] = settings.appSecret;
   }
@@ -58,7 +63,8 @@ export function buildProxyStreamUrl(
 async function apiFetch<T>(
   settings: ConnectionSettings,
   path: string,
-  init?: RequestInit
+  init?: RequestInit,
+  isFormData = false
 ): Promise<T> {
   if (!settings.apiUrl) {
     throw new Error("Configura primero la URL de tu servidor Modal en Ajustes.");
@@ -66,7 +72,7 @@ async function apiFetch<T>(
   const res = await fetch(`${settings.apiUrl}${path}`, {
     ...init,
     headers: {
-      ...buildHeaders(settings),
+      ...buildHeaders(settings, !isFormData),
       ...(init?.headers || {}),
     },
   });
@@ -105,19 +111,44 @@ export async function fetchDriveFiles(
     }>;
   }
   const data = await apiFetch<DriveApiResponse>(settings, "/api/drive/files");
-  return data.files.map((f) => ({
-    id: f.id,
-    name: f.name,
-    origin: "drive",
-    mimeType: f.mimeType,
-    size: f.size,
-    hasProxy: f.hasProxy,
-    proxyId: f.proxyId ?? null,
-    previewUrl: f.proxyId ? buildProxyStreamUrl(settings, f.proxyId) : undefined,
-    duration: f.duration ?? 10,
-    width: f.width ?? undefined,
-    height: f.height ?? undefined,
-  }));
+  return data.files.map((f) => {
+    const kind = detectMediaKind({ type: f.mimeType, name: f.name }) ?? "video";
+    return {
+      id: f.id,
+      name: f.name,
+      kind,
+      origin: "drive",
+      mimeType: f.mimeType,
+      size: f.size,
+      hasProxy: f.hasProxy,
+      proxyId: f.proxyId ?? null,
+      previewUrl: f.proxyId ? buildProxyStreamUrl(settings, f.proxyId) : undefined,
+      waveform: kind === "audio" ? generateFallbackWaveform(80) : undefined,
+      duration: f.duration ?? 10,
+      width: f.width ?? undefined,
+      height: f.height ?? undefined,
+    };
+  });
+}
+
+export async function uploadMediaToDrive(
+  settings: ConnectionSettings,
+  file: File
+): Promise<{
+  file: { id: string; name: string; size?: string };
+  proxyJobId: string;
+}> {
+  const form = new FormData();
+  form.append("file", file);
+  return apiFetch(
+    settings,
+    "/api/drive/upload",
+    {
+      method: "POST",
+      body: form,
+    },
+    true
+  );
 }
 
 export async function requestProxyGeneration(

@@ -28,6 +28,7 @@ cpu_image = (
     modal.Image.debian_slim(python_version="3.11")
     .pip_install(
         "fastapi[standard]>=0.115.0",
+        "python-multipart>=0.0.12",
         "pydantic>=2.9.0",
         "google-api-python-client>=2.150.0",
         "google-auth>=2.35.0",
@@ -62,6 +63,7 @@ def _update_job(job_id: str, **fields: Any) -> None:
 )
 def generate_proxy_task(job_id: str, source_file_id: str, source_name: str) -> None:
     """Descarga el original de Drive, genera un proxy 480p con GPU y lo guarda."""
+    import json
     from drive_client import DriveClient
     from ffmpeg_engine import create_proxy
 
@@ -78,12 +80,10 @@ def generate_proxy_task(job_id: str, source_file_id: str, source_name: str) -> N
             _update_job(job_id, progress=25, message=f"Descargando {source_name}...")
             drive.download_file(source_file_id, local_src)
 
-            _update_job(job_id, progress=50, message="Generando proxy ligero 480p con GPU...")
+            _update_job(job_id, progress=50, message="Generando proxy ligero con GPU...")
             meta = create_proxy(local_src, local_proxy)
 
             _update_job(job_id, progress=80, message="Subiendo proxy a Google Drive...")
-            import json
-
             uploaded = drive.upload_file(
                 local_proxy,
                 filename=f"proxy_{source_file_id}.mp4",
@@ -93,7 +93,6 @@ def generate_proxy_task(job_id: str, source_file_id: str, source_name: str) -> N
                 overwrite=True,
             )
 
-            # Guardar también copia en caché local del Volume de Modal para streaming instantáneo
             cache_dir = Path("/cache/proxies")
             cache_dir.mkdir(parents=True, exist_ok=True)
             cache_path = cache_dir / f"{uploaded['id']}.mp4"
@@ -120,17 +119,18 @@ def generate_proxy_task(job_id: str, source_file_id: str, source_name: str) -> N
     secrets=[app_secret],
 )
 def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
-    """Renderiza el timeline JSON sobre los videos originales en alta calidad con GPU."""
+    """Renderiza el timeline JSON (video + audio + textos) sobre los ORIGINALES con GPU."""
     from drive_client import DriveClient
     from ffmpeg_engine import render_timeline
 
     try:
-        _update_job(job_id, status="running", progress=5, message="Preparando clips originales...")
+        _update_job(job_id, status="running", progress=5, message="Preparando medios originales...")
         drive = DriveClient()
         folders = drive.ensure_workspace()
 
         clips = timeline.get("clips", [])
-        unique_ids = list({c["sourceId"] for c in clips})
+        audio_clips = timeline.get("audioClips", [])
+        unique_ids = list({c["sourceId"] for c in [*clips, *audio_clips]})
 
         with tempfile.TemporaryDirectory() as tmp:
             source_paths: dict[str, str] = {}
@@ -139,9 +139,9 @@ def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
                 _update_job(
                     job_id,
                     progress=pct,
-                    message=f"Descargando clip original {i + 1}/{len(unique_ids)}...",
+                    message=f"Descargando archivo {i + 1}/{len(unique_ids)} desde Drive...",
                 )
-                dest = os.path.join(tmp, f"clip_{i}.mp4")
+                dest = os.path.join(tmp, f"media_{i}.bin")
                 drive.download_file(sid, dest)
                 source_paths[sid] = dest
 
@@ -191,21 +191,21 @@ def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
 @app.function(
     image=cpu_image,
     cpu=0.5,
-    memory=512,
+    memory=1024,
     timeout=300,
     secrets=[app_secret],
     volumes={"/cache": proxy_volume},
 )
 @modal.asgi_app()
 def web_api():
-    from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+    from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import StreamingResponse
     from pydantic import BaseModel
 
     from drive_client import DriveClient
 
-    api = FastAPI(title="Mi Editor de Video API", version="1.0.0")
+    api = FastAPI(title="Mi Editor de Video API", version="1.1.0")
     api.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -242,6 +242,39 @@ def web_api():
         drive = DriveClient()
         return drive.list_media_files()
 
+    @api.post("/api/drive/upload", dependencies=[Depends(verify_secret)])
+    async def upload_media_to_drive(file: UploadFile = File(...)) -> dict[str, Any]:
+        """Sube un video o audio arrastrado desde la web directo a 01_Originales y lanza proxy GPU."""
+        drive = DriveClient()
+        folders = drive.ensure_workspace()
+        filename = file.filename or f"media_{uuid.uuid4().hex[:6]}.mp4"
+        mime_type = file.content_type or "application/octet-stream"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            local_path = os.path.join(tmp, filename)
+            with open(local_path, "wb") as out:
+                while chunk := await file.read(4 * 1024 * 1024):
+                    out.write(chunk)
+            uploaded = drive.upload_file(
+                local_path,
+                filename=filename,
+                folder_id=folders["originals"],
+                mime_type=mime_type,
+                overwrite=False,
+            )
+
+        job_id = f"proxy_{uuid.uuid4().hex[:10]}"
+        _update_job(
+            job_id,
+            id=job_id,
+            type="proxy",
+            status="queued",
+            progress=0,
+            message="En cola para generar proxy GPU...",
+        )
+        generate_proxy_task.spawn(job_id, uploaded["id"], uploaded["name"])
+        return {"file": uploaded, "proxyJobId": job_id}
+
     @api.post("/api/proxy", dependencies=[Depends(verify_secret)])
     def start_proxy(req: ProxyRequest) -> dict[str, Any]:
         job_id = f"proxy_{uuid.uuid4().hex[:10]}"
@@ -251,7 +284,7 @@ def web_api():
 
     @api.get("/api/proxy-stream/{proxy_file_id}", dependencies=[Depends(verify_secret)])
     def stream_proxy(proxy_file_id: str, request: Request):
-        """Sirve el proxy 480p con soporte HTTP Range (206) para adelantar/retroceder sin lag."""
+        """Sirve el proxy ligero con soporte HTTP Range (206) para scrub fluido."""
         proxy_volume.reload()
         cache_dir = Path("/cache/proxies")
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -317,9 +350,16 @@ def web_api():
     @api.post("/api/render", dependencies=[Depends(verify_secret)])
     def start_render(timeline: dict[str, Any]) -> dict[str, Any]:
         if not timeline.get("clips"):
-            raise HTTPException(status_code=400, detail="Agrega al menos un clip al timeline.")
+            raise HTTPException(status_code=400, detail="Agrega al menos un clip de video al timeline.")
         job_id = f"render_{uuid.uuid4().hex[:10]}"
-        _update_job(job_id, id=job_id, type="render", status="queued", progress=0, message="Iniciando GPU NVIDIA T4...")
+        _update_job(
+            job_id,
+            id=job_id,
+            type="render",
+            status="queued",
+            progress=0,
+            message="Iniciando GPU NVIDIA T4...",
+        )
         render_timeline_task.spawn(job_id, timeline)
         return {"jobId": job_id}
 

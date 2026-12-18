@@ -2,12 +2,14 @@ import { useRef, useState } from "react";
 import {
   Cloud,
   Cpu,
-  FolderOpen,
+  Film,
+  GripVertical,
   HardDrive,
   Loader2,
+  Music,
   Plus,
   RefreshCw,
-  Video,
+  Upload,
 } from "lucide-react";
 import { useEditorStore } from "../store/useEditorStore";
 import {
@@ -15,8 +17,10 @@ import {
   fetchDriveFiles,
   fetchJobStatus,
   requestProxyGeneration,
+  uploadMediaToDrive,
 } from "../services/api";
 import { MediaAsset } from "../types/editor";
+import { createLocalAssetFromFile, detectMediaKind } from "../utils/media";
 
 function formatBytes(bytes: number): string {
   if (!bytes) return "";
@@ -32,22 +36,6 @@ function formatDuration(sec?: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
-function readLocalVideoDuration(url: string): Promise<{ duration: number; width: number; height: number }> {
-  return new Promise((resolve) => {
-    const v = document.createElement("video");
-    v.preload = "metadata";
-    v.onloadedmetadata = () => {
-      resolve({
-        duration: Number.isFinite(v.duration) ? v.duration : 10,
-        width: v.videoWidth || 0,
-        height: v.videoHeight || 0,
-      });
-    };
-    v.onerror = () => resolve({ duration: 10, width: 0, height: 0 });
-    v.src = url;
-  });
-}
-
 export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
   const {
     assets,
@@ -56,11 +44,65 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
     addLocalAsset,
     updateAsset,
     addClipFromAsset,
+    addAudioFromAsset,
   } = useEditorStore();
+
+  const [filter, setFilter] = useState<"all" | "video" | "audio">("all");
   const [loadingDrive, setLoadingDrive] = useState(false);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [dragOverBin, setDragOverBin] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [proxyJobs, setProxyJobs] = useState<Record<string, { progress: number; message: string }>>({});
+  const [proxyJobs, setProxyJobs] = useState<
+    Record<string, { progress: number; message: string }>
+  >({});
+
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const pollProxyJob = (assetId: string, jobId: string, fallbackDuration = 10) => {
+    const poll = async () => {
+      try {
+        const st = await fetchJobStatus(connection, jobId);
+        if (st.status === "done" && st.proxyId) {
+          const meta = (st.meta || {}) as {
+            duration?: number;
+            width?: number;
+            height?: number;
+          };
+          updateAsset(assetId, {
+            hasProxy: true,
+            proxyId: st.proxyId,
+            previewUrl: buildProxyStreamUrl(connection, st.proxyId),
+            duration: meta.duration ?? fallbackDuration,
+            width: meta.width,
+            height: meta.height,
+          });
+          setProxyJobs((prev) => {
+            const copy = { ...prev };
+            delete copy[assetId];
+            return copy;
+          });
+          return;
+        }
+        if (st.status === "error") {
+          setError(st.message || "Error al generar proxy.");
+          setProxyJobs((prev) => {
+            const copy = { ...prev };
+            delete copy[assetId];
+            return copy;
+          });
+          return;
+        }
+        setProxyJobs((prev) => ({
+          ...prev,
+          [assetId]: { progress: st.progress, message: st.message },
+        }));
+        setTimeout(poll, 2000);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Error consultando proxy.");
+      }
+    };
+    setTimeout(poll, 1500);
+  };
 
   const handleSyncDrive = async () => {
     if (!connection.apiUrl) {
@@ -85,44 +127,9 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
       ...prev,
       [asset.id]: { progress: 5, message: "Iniciando GPU..." },
     }));
-
     try {
       const jobId = await requestProxyGeneration(connection, asset.id, asset.name);
-      const poll = async () => {
-        const st = await fetchJobStatus(connection, jobId);
-        if (st.status === "done" && st.proxyId) {
-          const meta = (st.meta || {}) as { duration?: number; width?: number; height?: number };
-          updateAsset(asset.id, {
-            hasProxy: true,
-            proxyId: st.proxyId,
-            previewUrl: buildProxyStreamUrl(connection, st.proxyId),
-            duration: meta.duration ?? asset.duration,
-            width: meta.width ?? asset.width,
-            height: meta.height ?? asset.height,
-          });
-          setProxyJobs((prev) => {
-            const copy = { ...prev };
-            delete copy[asset.id];
-            return copy;
-          });
-          return;
-        }
-        if (st.status === "error") {
-          setError(st.message || "Error al generar proxy.");
-          setProxyJobs((prev) => {
-            const copy = { ...prev };
-            delete copy[asset.id];
-            return copy;
-          });
-          return;
-        }
-        setProxyJobs((prev) => ({
-          ...prev,
-          [asset.id]: { progress: st.progress, message: st.message },
-        }));
-        setTimeout(poll, 2000);
-      };
-      setTimeout(poll, 1500);
+      pollProxyJob(asset.id, jobId, asset.duration);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Error creando proxy.");
       setProxyJobs((prev) => {
@@ -133,70 +140,164 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
     }
   };
 
-  const handleLocalFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const blobUrl = URL.createObjectURL(file);
-    const meta = await readLocalVideoDuration(blobUrl);
-    const asset: MediaAsset = {
-      id: `local_${crypto.randomUUID().slice(0, 8)}`,
-      name: file.name,
-      origin: "local",
-      mimeType: file.type || "video/mp4",
-      size: file.size,
-      hasProxy: true,
-      previewUrl: blobUrl,
-      duration: meta.duration,
-      width: meta.width,
-      height: meta.height,
-    };
-    addLocalAsset(asset);
-    e.target.value = "";
+  const importFiles = async (fileList: FileList | File[], uploadToCloud = false) => {
+    const files = Array.from(fileList).filter((f) => detectMediaKind(f) !== null);
+    if (!files.length) return;
+
+    setError(null);
+    for (const file of files) {
+      if (uploadToCloud && connection.apiUrl) {
+        setUploadingCount((c) => c + 1);
+        try {
+          const uploaded = await uploadMediaToDrive(connection, file);
+          const kind = detectMediaKind(file) ?? "video";
+          const cloudAsset: MediaAsset = {
+            id: uploaded.file.id,
+            name: uploaded.file.name,
+            kind,
+            origin: "drive",
+            mimeType: file.type || (kind === "audio" ? "audio/mpeg" : "video/mp4"),
+            size: file.size,
+            hasProxy: false,
+            duration: 10,
+          };
+          addLocalAsset(cloudAsset);
+          setProxyJobs((prev) => ({
+            ...prev,
+            [cloudAsset.id]: { progress: 8, message: "Generando proxy GPU..." },
+          }));
+          pollProxyJob(cloudAsset.id, uploaded.proxyJobId, 10);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : "Error subiendo archivo.");
+        } finally {
+          setUploadingCount((c) => Math.max(0, c - 1));
+        }
+      } else {
+        const localAsset = await createLocalAssetFromFile(file);
+        if (localAsset) {
+          addLocalAsset(localAsset);
+        }
+      }
+    }
   };
 
+  const handleDropFiles = async (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragOverBin(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      await importFiles(e.dataTransfer.files, false);
+    }
+  };
+
+  const filteredAssets = assets.filter((a) =>
+    filter === "all" ? true : a.kind === filter
+  );
+  const videoCount = assets.filter((a) => a.kind === "video").length;
+  const audioCount = assets.filter((a) => a.kind === "audio").length;
+
   return (
-    <aside className="w-72 border-r border-zinc-800 bg-zinc-950/80 flex flex-col shrink-0 min-h-0">
-      <div className="p-3 border-b border-zinc-800 space-y-2">
+    <aside
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes("Files")) {
+          e.preventDefault();
+          setDragOverBin(true);
+        }
+      }}
+      onDragLeave={() => setDragOverBin(false)}
+      onDrop={handleDropFiles}
+      className={`w-80 border-r border-zinc-800/90 bg-[#0c0c0f] flex flex-col shrink-0 min-h-0 transition ${
+        dragOverBin ? "ring-2 ring-inset ring-cyan-400 bg-cyan-950/20" : ""
+      }`}
+    >
+      {/* Cabecera Medios */}
+      <div className="p-3 border-b border-zinc-800/80 space-y-2.5">
         <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            Medios y Clips
+          <h2 className="text-[11px] font-bold uppercase tracking-widest text-zinc-400">
+            Bandeja de Medios
           </h2>
           <button
             onClick={handleSyncDrive}
             disabled={loadingDrive}
-            className="inline-flex items-center gap-1 text-xs text-cyan-400 hover:text-cyan-300 cursor-pointer disabled:opacity-50"
-            title="Sincronizar carpeta 01_Originales de Google Drive"
+            className="inline-flex items-center gap-1 text-[11px] font-medium text-cyan-400 hover:text-cyan-300 cursor-pointer disabled:opacity-50"
+            title="Sincronizar con Google Drive"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loadingDrive ? "animate-spin" : ""}`} />
-            <span>Drive</span>
+            <RefreshCw className={`w-3 h-3 ${loadingDrive ? "animate-spin" : ""}`} />
+            <span>Sync Drive</span>
           </button>
         </div>
 
+        {/* Botones de importación */}
         <div className="grid grid-cols-2 gap-1.5">
+          <button
+            onClick={() => fileInputRef.current?.click()}
+            className="flex items-center justify-center gap-1.5 text-xs font-medium bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-300 py-1.5 px-2 rounded-lg transition cursor-pointer"
+            title="Importar videos o audios desde tu PC"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>Importar</span>
+          </button>
           <button
             onClick={handleSyncDrive}
             disabled={loadingDrive}
-            className="flex items-center justify-center gap-1.5 text-xs bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 py-1.5 px-2 rounded-lg transition cursor-pointer"
+            className="flex items-center justify-center gap-1.5 text-xs font-medium bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 py-1.5 px-2 rounded-lg transition cursor-pointer"
+            title="Cargar videos y audios desde Google Drive"
           >
-            <Cloud className="w-3.5 h-3.5 text-cyan-400" />
-            <span>Leer Drive</span>
-          </button>
-          <button
-            onClick={() => fileInputRef.current?.click()}
-            className="flex items-center justify-center gap-1.5 text-xs bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 py-1.5 px-2 rounded-lg transition cursor-pointer"
-            title="Carga un video de tu PC solo para probar la interfaz"
-          >
-            <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
-            <span>Prueba local</span>
+            <Cloud className="w-3.5 h-3.5 text-indigo-400" />
+            <span>Google Drive</span>
           </button>
           <input
             ref={fileInputRef}
             type="file"
-            accept="video/*"
-            onChange={handleLocalFileChange}
+            multiple
+            accept="video/*,audio/*"
+            onChange={(e) => {
+              if (e.target.files) importFiles(e.target.files, false);
+              e.target.value = "";
+            }}
             className="hidden"
           />
         </div>
+
+        {/* Pestañas de filtro */}
+        <div className="grid grid-cols-3 bg-zinc-900/90 border border-zinc-800/80 rounded-lg p-0.5 text-[11px]">
+          <button
+            onClick={() => setFilter("all")}
+            className={`py-1 rounded-md transition cursor-pointer ${
+              filter === "all"
+                ? "bg-zinc-800 text-zinc-100 font-semibold"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            Todos ({assets.length})
+          </button>
+          <button
+            onClick={() => setFilter("video")}
+            className={`py-1 rounded-md transition cursor-pointer ${
+              filter === "video"
+                ? "bg-zinc-800 text-cyan-300 font-semibold"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            Video ({videoCount})
+          </button>
+          <button
+            onClick={() => setFilter("audio")}
+            className={`py-1 rounded-md transition cursor-pointer ${
+              filter === "audio"
+                ? "bg-zinc-800 text-emerald-300 font-semibold"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            Audio ({audioCount})
+          </button>
+        </div>
+
+        {uploadingCount > 0 && (
+          <div className="flex items-center gap-2 text-[11px] text-cyan-300 bg-cyan-500/10 border border-cyan-500/30 rounded-md px-2.5 py-1.5">
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            <span>Subiendo {uploadingCount} archivo(s) a Google Drive...</span>
+          </div>
+        )}
 
         {error && (
           <div className="text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-md p-2">
@@ -205,85 +306,139 @@ export function MediaBin({ onOpenSettings }: { onOpenSettings: () => void }) {
         )}
       </div>
 
+      {/* Lista de medios con miniaturas y Drag & Drop al Timeline */}
       <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
-        {assets.length === 0 ? (
-          <div className="text-center py-10 px-3 text-zinc-500 space-y-2">
-            <Video className="w-8 h-8 mx-auto opacity-40" />
-            <p className="text-xs leading-relaxed">
-              Sube tus videos a{" "}
-              <span className="text-zinc-300 font-medium">
-                MiEditorVideo/01_Originales
-              </span>{" "}
-              en Google Drive y pulsa <strong>Leer Drive</strong>.
+        {filteredAssets.length === 0 ? (
+          <div
+            onClick={() => fileInputRef.current?.click()}
+            className="border-2 border-dashed border-zinc-800 hover:border-cyan-500/50 rounded-xl p-6 text-center cursor-pointer transition space-y-2.5 mt-2 bg-zinc-900/30"
+          >
+            <div className="w-10 h-10 rounded-full bg-zinc-900 border border-zinc-800 mx-auto flex items-center justify-center">
+              <Upload className="w-4 h-4 text-cyan-400" />
+            </div>
+            <p className="text-xs font-medium text-zinc-200">
+              Arrastra tus videos o audios aquí
             </p>
-            <p className="text-[11px] text-zinc-500">
-              O usa <strong>Prueba local</strong> para probar cortes ahora mismo.
+            <p className="text-[11px] text-zinc-500 leading-relaxed">
+              Soporta MP4, MOV, WebM, MP3, WAV, M4A. Luego arrástralos directo a las
+              pistas del timeline.
             </p>
           </div>
         ) : (
-          assets.map((asset) => {
+          filteredAssets.map((asset) => {
             const job = proxyJobs[asset.id];
+            const isAudio = asset.kind === "audio";
+
             return (
               <div
                 key={asset.id}
-                className="rounded-lg border border-zinc-800 bg-zinc-900/70 p-2.5 space-y-2 hover:border-zinc-700 transition"
+                draggable={asset.hasProxy}
+                onDragStart={(e) => {
+                  e.dataTransfer.setData("application/x-editor-asset", asset.id);
+                  e.dataTransfer.effectAllowed = "copy";
+                }}
+                className={`group rounded-xl border border-zinc-800/90 bg-zinc-900/60 overflow-hidden hover:border-zinc-700 transition ${
+                  asset.hasProxy ? "cursor-grab active:cursor-grabbing" : ""
+                }`}
               >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
+                {/* Miniatura o Forma de Onda */}
+                <div className="relative h-24 bg-zinc-950 flex items-center justify-center overflow-hidden">
+                  {isAudio ? (
+                    <div className="w-full h-full px-3 flex items-center gap-[2px] bg-gradient-to-br from-emerald-950/60 to-zinc-950">
+                      {(asset.waveform || []).slice(0, 48).map((peak, i) => (
+                        <div
+                          key={i}
+                          className="flex-1 bg-emerald-400/70 rounded-full"
+                          style={{ height: `${Math.max(12, Math.round(peak * 78))}%` }}
+                        />
+                      ))}
+                      <div className="absolute top-2 left-2 inline-flex items-center gap-1 text-[10px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-1.5 py-0.5 rounded">
+                        <Music className="w-2.5 h-2.5" />
+                        AUDIO
+                      </div>
+                    </div>
+                  ) : asset.thumbnailUrl ? (
+                    <img
+                      src={asset.thumbnailUrl}
+                      alt={asset.name}
+                      className="w-full h-full object-cover"
+                      draggable={false}
+                    />
+                  ) : (
+                    <Film className="w-7 h-7 text-zinc-700" />
+                  )}
+
+                  {/* Badges flotantes */}
+                  <div className="absolute bottom-1.5 right-1.5 bg-black/80 text-zinc-100 font-mono text-[10px] px-1.5 py-0.5 rounded">
+                    {formatDuration(asset.duration)}
+                  </div>
+                  <div className="absolute top-1.5 right-1.5 bg-black/75 text-zinc-300 text-[10px] px-1.5 py-0.5 rounded inline-flex items-center gap-1">
+                    {asset.origin === "drive" ? (
+                      <Cloud className="w-2.5 h-2.5 text-cyan-400" />
+                    ) : (
+                      <HardDrive className="w-2.5 h-2.5 text-amber-400" />
+                    )}
+                    {formatBytes(asset.size)}
+                  </div>
+
+                  {/* Botón rápido '+' al pasar mouse */}
+                  {asset.hasProxy && !job && (
+                    <button
+                      onClick={() =>
+                        isAudio
+                          ? addAudioFromAsset(asset, "A1")
+                          : addClipFromAsset(asset)
+                      }
+                      className="absolute bottom-1.5 left-1.5 w-6 h-6 rounded-md bg-cyan-500 hover:bg-cyan-400 text-zinc-950 flex items-center justify-center shadow-lg opacity-90 group-hover:opacity-100 transition cursor-pointer"
+                      title={
+                        isAudio ? "Añadir a pista de Audio A1" : "Añadir a pista de Video V1"
+                      }
+                    >
+                      <Plus className="w-4 h-4 stroke-[2.5]" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Pie de tarjeta */}
+                <div className="p-2 space-y-1.5">
+                  <div className="flex items-center gap-1">
+                    {asset.hasProxy && (
+                      <GripVertical className="w-3.5 h-3.5 text-zinc-600 shrink-0" />
+                    )}
                     <p
-                      className="text-xs font-medium text-zinc-100 truncate"
+                      className="text-xs font-medium text-zinc-200 truncate"
                       title={asset.name}
                     >
                       {asset.name}
                     </p>
-                    <div className="flex items-center gap-2 mt-0.5 text-[11px] text-zinc-400">
-                      <span className="inline-flex items-center gap-1">
-                        {asset.origin === "drive" ? (
-                          <Cloud className="w-3 h-3 text-cyan-400" />
-                        ) : (
-                          <HardDrive className="w-3 h-3 text-amber-400" />
-                        )}
-                        {asset.origin === "drive" ? "Drive" : "Local"}
-                      </span>
-                      {asset.size > 0 && <span>{formatBytes(asset.size)}</span>}
-                      {asset.hasProxy && <span>{formatDuration(asset.duration)}</span>}
-                    </div>
                   </div>
-                </div>
 
-                {job ? (
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px] text-cyan-300">
-                      <span className="inline-flex items-center gap-1 truncate">
-                        <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-                        {job.message}
-                      </span>
-                      <span>{job.progress}%</span>
+                  {job ? (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[10px] text-cyan-300">
+                        <span className="inline-flex items-center gap-1 truncate">
+                          <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                          {job.message}
+                        </span>
+                        <span>{job.progress}%</span>
+                      </div>
+                      <div className="h-1 bg-zinc-800 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-cyan-500 transition-all"
+                          style={{ width: `${job.progress}%` }}
+                        />
+                      </div>
                     </div>
-                    <div className="h-1.5 bg-zinc-800 rounded-full overflow-hidden">
-                      <div
-                        className="h-full bg-cyan-500 transition-all"
-                        style={{ width: `${job.progress}%` }}
-                      />
-                    </div>
-                  </div>
-                ) : asset.hasProxy ? (
-                  <button
-                    onClick={() => addClipFromAsset(asset)}
-                    className="w-full inline-flex items-center justify-center gap-1.5 text-xs font-medium bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 py-1.5 rounded-md transition cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Añadir al timeline
-                  </button>
-                ) : (
-                  <button
-                    onClick={() => handleGenerateProxy(asset)}
-                    className="w-full inline-flex items-center justify-center gap-1.5 text-xs font-medium bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30 py-1.5 rounded-md transition cursor-pointer"
-                  >
-                    <Cpu className="w-3.5 h-3.5" />
-                    Generar Proxy 480p (GPU)
-                  </button>
-                )}
+                  ) : !asset.hasProxy ? (
+                    <button
+                      onClick={() => handleGenerateProxy(asset)}
+                      className="w-full inline-flex items-center justify-center gap-1.5 text-[11px] font-medium bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30 py-1 rounded-md transition cursor-pointer"
+                    >
+                      <Cpu className="w-3 h-3" />
+                      Generar Proxy GPU
+                    </button>
+                  ) : null}
+                </div>
               </div>
             );
           })
