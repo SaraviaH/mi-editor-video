@@ -1,8 +1,7 @@
 /**
- * Persistencia local robusta con IndexedDB:
- * - Guarda los archivos binarios reales (videos, audios, imágenes) que arrastras desde tu PC
- *   para que NO se pierdan al recargar la página (F5) o cerrar el navegador.
- * - Guarda automáticamente el estado completo del timeline (cortes, pistas, textos, filtros, recorte).
+ * Persistencia local robusta con IndexedDB (VIEA Studio v2):
+ * - Guarda archivos binarios reales (videos, audios, imágenes) para editar sin lag ni pérdidas.
+ * - Guarda MÚLTIPLES proyectos de edición independientes con nombre, carpeta, miniatura y estado Drive.
  */
 
 import {
@@ -18,18 +17,23 @@ import {
 } from "../types/editor";
 
 const DB_NAME = "mi_editor_video_db";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_BLOBS = "media_blobs";
 const STORE_STATE = "workspace_state";
+const STORE_PROJECTS = "projects";
 const CURRENT_KEY = "current_workspace";
 
 export interface SavedWorkspaceSnapshot {
   version: number;
   updatedAt: number;
+  projectId?: string;
   projectName: string;
+  projectFolder?: string;
+  driveProjectId?: string | null;
   aspectRatio: AspectRatio;
   fps: number;
   currentTime: number;
+  autoDucking?: boolean;
   assets: MediaAsset[];
   clips: TimelineClip[];
   overlayVideos?: VideoOverlayClip[];
@@ -38,6 +42,21 @@ export interface SavedWorkspaceSnapshot {
   overlays: TextOverlay[];
   markers: TimelineMarker[];
   tracks: Record<"T1" | "I1" | "V2" | "V1" | "A1" | "A2", TrackControlState>;
+}
+
+export interface SavedProjectRecord {
+  id: string;
+  projectName: string;
+  folder: string;
+  aspectRatio: AspectRatio;
+  fps: number;
+  thumbnail?: string;
+  duration: number;
+  clipCount: number;
+  updatedAt: number;
+  driveFileId?: string | null;
+  cloudSynced?: boolean;
+  snapshot: SavedWorkspaceSnapshot;
 }
 
 interface StoredBlobRecord {
@@ -57,6 +76,9 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_STATE)) {
         db.createObjectStore(STORE_STATE);
+      }
+      if (!db.objectStoreNames.contains(STORE_PROJECTS)) {
+        db.createObjectStore(STORE_PROJECTS, { keyPath: "id" });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -162,12 +184,135 @@ export async function loadWorkspaceSnapshot(): Promise<SavedWorkspaceSnapshot | 
   });
 }
 
+export async function saveLocalProject(record: SavedProjectRecord): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_PROJECTS, "readwrite");
+    tx.objectStore(STORE_PROJECTS).put(record);
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error);
+    };
+  });
+}
+
+export async function getLocalProject(id: string): Promise<SavedProjectRecord | null> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_PROJECTS, "readonly");
+    const req = tx.objectStore(STORE_PROJECTS).get(id);
+    req.onsuccess = () => {
+      db.close();
+      resolve((req.result as SavedProjectRecord | undefined) ?? null);
+    };
+    req.onerror = () => {
+      db.close();
+      reject(req.error);
+    };
+  });
+}
+
+export async function listLocalProjects(): Promise<SavedProjectRecord[]> {
+  const db = await openDb();
+  const rows: SavedProjectRecord[] = await new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_PROJECTS, "readonly");
+    const req = tx.objectStore(STORE_PROJECTS).getAll();
+    req.onsuccess = () => {
+      db.close();
+      resolve((req.result || []) as SavedProjectRecord[]);
+    };
+    req.onerror = () => {
+      db.close();
+      reject(req.error);
+    };
+  });
+
+  // Migración automática si el usuario tenía una edición previa en workspace_state
+  if (rows.length === 0) {
+    const legacy = await loadWorkspaceSnapshot();
+    if (
+      legacy &&
+      (legacy.clips?.length ||
+        legacy.audioClips?.length ||
+        legacy.overlays?.length ||
+        legacy.assets?.length)
+    ) {
+      const migratedId = legacy.projectId || `proj_${crypto.randomUUID().slice(0, 8)}`;
+      const migrated: SavedProjectRecord = {
+        id: migratedId,
+        projectName: legacy.projectName || "Mi Edición Guardada",
+        folder: legacy.projectFolder || "General",
+        aspectRatio: legacy.aspectRatio || "16:9",
+        fps: legacy.fps || 30,
+        thumbnail: legacy.clips?.[0]?.thumbnailUrl,
+        duration: (legacy.clips || []).reduce(
+          (sum, c) => sum + Math.max(0.1, (c.sourceEnd - c.sourceStart) / (c.speed || 1)),
+          0
+        ),
+        clipCount: (legacy.clips?.length || 0) + (legacy.audioClips?.length || 0),
+        updatedAt: legacy.updatedAt || Date.now(),
+        driveFileId: legacy.driveProjectId ?? null,
+        cloudSynced: Boolean(legacy.driveProjectId),
+        snapshot: { ...legacy, projectId: migratedId },
+      };
+      await saveLocalProject(migrated);
+      return [migrated];
+    }
+  }
+
+  return rows.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+
+export async function updateLocalProjectMeta(
+  id: string,
+  patch: Partial<
+    Pick<SavedProjectRecord, "projectName" | "folder" | "driveFileId" | "cloudSynced">
+  >
+): Promise<void> {
+  const existing = await getLocalProject(id);
+  if (!existing) return;
+  const updated: SavedProjectRecord = {
+    ...existing,
+    ...patch,
+    updatedAt: Date.now(),
+    snapshot: {
+      ...existing.snapshot,
+      projectName: patch.projectName ?? existing.snapshot.projectName,
+      projectFolder: patch.folder ?? existing.snapshot.projectFolder,
+      driveProjectId:
+        patch.driveFileId !== undefined
+          ? patch.driveFileId
+          : existing.snapshot.driveProjectId,
+    },
+  };
+  await saveLocalProject(updated);
+}
+
+export async function deleteLocalProject(id: string): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_PROJECTS, "readwrite");
+    tx.objectStore(STORE_PROJECTS).delete(id);
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error);
+    };
+  });
+}
+
 export async function clearLocalWorkspace(): Promise<void> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_STATE, STORE_BLOBS], "readwrite");
+    const tx = db.transaction([STORE_STATE], "readwrite");
     tx.objectStore(STORE_STATE).clear();
-    tx.objectStore(STORE_BLOBS).clear();
     tx.oncomplete = () => {
       db.close();
       resolve();

@@ -193,7 +193,9 @@ export interface TrackControlState {
 
 export interface TimelineProjectPayload {
   version: number;
+  projectId?: string;
   projectName: string;
+  projectFolder?: string;
   aspectRatio: AspectRatio;
   fps: number;
   exportFormat?: "mp4" | "mp3" | "gif";

@@ -28,7 +28,10 @@ import { FILTER_PRESETS, generateFallbackWaveform } from "../utils/media";
 import {
   clearLocalWorkspace,
   getAllMediaBlobs,
+  getLocalProject,
   loadWorkspaceSnapshot,
+  SavedWorkspaceSnapshot,
+  saveLocalProject,
   saveMediaBlob,
   saveWorkspaceSnapshot,
 } from "../storage/localDb";
@@ -120,7 +123,10 @@ export function getClipAtTimelineTime(
 }
 
 interface EditorState {
+  currentProjectId: string;
   projectName: string;
+  projectFolder: string;
+  driveProjectId: string | null;
   aspectRatio: AspectRatio;
   fps: number;
   assets: MediaAsset[];
@@ -157,6 +163,8 @@ interface EditorState {
   future: HistorySnapshot[];
 
   setProjectName: (name: string) => void;
+  setProjectFolder: (folder: string) => void;
+  setDriveProjectId: (id: string | null) => void;
   setAspectRatio: (ratio: AspectRatio) => void;
   setZoom: (zoom: number) => void;
   setSnapEnabled: (enabled: boolean) => void;
@@ -180,6 +188,12 @@ interface EditorState {
   setConnection: (settings: ConnectionSettings) => void;
 
   hydrateFromIndexedDb: () => Promise<void>;
+  openLocalProjectById: (projectId: string) => Promise<boolean>;
+  createNewProject: (opts: {
+    name: string;
+    folder?: string;
+    aspectRatio: AspectRatio;
+  }) => Promise<string>;
   persistNowToIndexedDb: () => Promise<void>;
   resetProject: () => Promise<void>;
   promoteLocalAssetToDrive: (
@@ -274,7 +288,10 @@ function pushHistory(state: EditorState): Pick<EditorState, "past" | "future"> {
 }
 
 export const useEditorStore = create<EditorState>((set, get) => ({
-  projectName: "Mi Proyecto Pro",
+  currentProjectId: `proj_${crypto.randomUUID().slice(0, 8)}`,
+  projectName: "Mi Proyecto VIEA",
+  projectFolder: "General",
+  driveProjectId: null,
   aspectRatio: "16:9",
   fps: 30,
   assets: [],
@@ -318,6 +335,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   future: [],
 
   setProjectName: (projectName) => set({ projectName }),
+  setProjectFolder: (projectFolder) => set({ projectFolder }),
+  setDriveProjectId: (driveProjectId) => set({ driveProjectId }),
   setAspectRatio: (aspectRatio) => set({ aspectRatio }),
   setZoom: (zoom) => set({ zoom: Math.max(12, Math.min(180, zoom)) }),
   setSnapEnabled: (snapEnabled) => set({ snapEnabled }),
@@ -437,10 +456,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         .filter((i): i is ImageOverlay => i !== null);
 
       set({
-        projectName: snapshot.projectName || "Mi Proyecto Pro",
+        currentProjectId: snapshot.projectId || `proj_${crypto.randomUUID().slice(0, 8)}`,
+        projectName: snapshot.projectName || "Mi Proyecto VIEA",
+        projectFolder: snapshot.projectFolder || "General",
+        driveProjectId: snapshot.driveProjectId ?? null,
         aspectRatio: snapshot.aspectRatio || "16:9",
         fps: snapshot.fps || 30,
         currentTime: snapshot.currentTime || 0,
+        autoDucking: Boolean(snapshot.autoDucking),
         assets: restoredAssets,
         clips: restoredClips,
         overlayVideos: restoredOverlayVideos,
@@ -462,19 +485,186 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     }
   },
 
+  openLocalProjectById: async (projectId) => {
+    try {
+      const rec = await getLocalProject(projectId);
+      if (!rec) return false;
+      const snapshot = rec.snapshot;
+      const blobMap = await getAllMediaBlobs();
+      const connection = get().connection;
+      const liveUrlById = new Map<string, string>();
+      const thumbById = new Map<string, string>();
+
+      const restoredAssets: MediaAsset[] = [];
+      for (const a of snapshot.assets || []) {
+        if (a.origin === "local") {
+          const blob = blobMap.get(a.id);
+          if (blob) {
+            const url = URL.createObjectURL(blob);
+            liveUrlById.set(a.id, url);
+            const thumb = a.kind === "image" ? url : a.thumbnailUrl;
+            if (thumb) thumbById.set(a.id, thumb);
+            restoredAssets.push({ ...a, previewUrl: url, thumbnailUrl: thumb });
+          }
+        } else {
+          const proxyUrl =
+            a.proxyId && connection.apiUrl
+              ? buildProxyStreamUrl(connection, a.proxyId)
+              : a.previewUrl;
+          if (proxyUrl) liveUrlById.set(a.id, proxyUrl);
+          if (a.thumbnailUrl) thumbById.set(a.id, a.thumbnailUrl);
+          restoredAssets.push({ ...a, previewUrl: proxyUrl });
+        }
+      }
+
+      const restoredClips = (snapshot.clips || [])
+        .map((c): TimelineClip | null => {
+          const url = liveUrlById.get(c.sourceId) || (c.origin === "drive" ? c.previewUrl : "");
+          if (!url) return null;
+          return {
+            ...c,
+            zoomEnd: c.zoomEnd ?? c.scale ?? 1,
+            voiceEnhance: Boolean(c.voiceEnhance),
+            qualityPreset: c.qualityPreset ?? "none",
+            sharpness: c.sharpness ?? 0,
+            denoise: c.denoise ?? 0,
+            stabilize: Boolean(c.stabilize),
+            previewUrl: url,
+            thumbnailUrl: thumbById.get(c.sourceId) || c.thumbnailUrl,
+          };
+        })
+        .filter((c): c is TimelineClip => c !== null);
+
+      const restoredOverlayVideos = (snapshot.overlayVideos || [])
+        .map((v): VideoOverlayClip | null => {
+          const url = liveUrlById.get(v.sourceId) || (v.origin === "drive" ? v.previewUrl : "");
+          if (!url) return null;
+          return {
+            ...v,
+            previewUrl: url,
+            thumbnailUrl: thumbById.get(v.sourceId) || v.thumbnailUrl,
+          };
+        })
+        .filter((v): v is VideoOverlayClip => v !== null);
+
+      const restoredAudio = (snapshot.audioClips || [])
+        .map((a): AudioClip | null => {
+          const url = liveUrlById.get(a.sourceId) || (a.origin === "drive" ? a.previewUrl : "");
+          if (!url) return null;
+          return { ...a, voiceEnhance: Boolean(a.voiceEnhance), previewUrl: url };
+        })
+        .filter((a): a is AudioClip => a !== null);
+
+      const restoredImages = (snapshot.imageOverlays || [])
+        .map((img): ImageOverlay | null => {
+          const url =
+            liveUrlById.get(img.sourceId) ||
+            (img.previewUrl.startsWith("data:") ? img.previewUrl : "");
+          if (!url) return null;
+          return { ...img, previewUrl: url };
+        })
+        .filter((i): i is ImageOverlay => i !== null);
+
+      set({
+        currentProjectId: rec.id,
+        projectName: rec.projectName,
+        projectFolder: rec.folder || "General",
+        driveProjectId: rec.driveFileId ?? null,
+        aspectRatio: rec.aspectRatio || "16:9",
+        fps: rec.fps || 30,
+        currentTime: snapshot.currentTime || 0,
+        autoDucking: Boolean(snapshot.autoDucking),
+        assets: restoredAssets,
+        clips: restoredClips,
+        overlayVideos: restoredOverlayVideos,
+        audioClips: restoredAudio,
+        imageOverlays: restoredImages,
+        overlays: (snapshot.overlays || []).map((o) => ({
+          ...o,
+          strokeWidth: o.strokeWidth ?? 0,
+          strokeColor: o.strokeColor ?? "#000000",
+        })),
+        markers: snapshot.markers || [],
+        tracks: { ...get().tracks, ...(snapshot.tracks || {}) },
+        selectedClipId: restoredClips[0]?.id ?? null,
+        selectedVideoOverlayId: null,
+        selectedAudioId: null,
+        selectedImageId: null,
+        selectedOverlayId: null,
+        isPlaying: false,
+        past: [],
+        future: [],
+        hydrated: true,
+        saveStatus: rec.cloudSynced ? "cloud-saved" : "saved",
+        lastSavedAt: rec.updatedAt || Date.now(),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  },
+
+  createNewProject: async ({ name, folder = "General", aspectRatio }) => {
+    const newId = `proj_${crypto.randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    const freshTracks = {
+      T1: { muted: false, hidden: false, locked: false },
+      I1: { muted: false, hidden: false, locked: false },
+      V2: { muted: false, hidden: false, locked: false },
+      V1: { muted: false, hidden: false, locked: false },
+      A1: { muted: false, hidden: false, locked: false },
+      A2: { muted: false, hidden: false, locked: false },
+    };
+    set({
+      currentProjectId: newId,
+      projectName: name.trim() || "Nuevo Proyecto",
+      projectFolder: folder,
+      driveProjectId: null,
+      aspectRatio,
+      fps: 30,
+      autoDucking: false,
+      assets: [],
+      clips: [],
+      overlayVideos: [],
+      audioClips: [],
+      imageOverlays: [],
+      overlays: [],
+      markers: [],
+      tracks: freshTracks,
+      selectedClipId: null,
+      selectedVideoOverlayId: null,
+      selectedAudioId: null,
+      selectedImageId: null,
+      selectedOverlayId: null,
+      currentTime: 0,
+      isPlaying: false,
+      past: [],
+      future: [],
+      hydrated: true,
+      saveStatus: "saved",
+      lastSavedAt: now,
+    });
+    await get().persistNowToIndexedDb();
+    return newId;
+  },
+
   persistNowToIndexedDb: async () => {
     const s = get();
     if (!s.hydrated) return;
     set({ saveStatus: "saving" });
     try {
       const updatedAt = Date.now();
-      await saveWorkspaceSnapshot({
-        version: 4,
+      const snapshot: SavedWorkspaceSnapshot = {
+        version: 6,
         updatedAt,
+        projectId: s.currentProjectId,
         projectName: s.projectName,
+        projectFolder: s.projectFolder,
+        driveProjectId: s.driveProjectId,
         aspectRatio: s.aspectRatio,
         fps: s.fps,
         currentTime: s.currentTime,
+        autoDucking: s.autoDucking,
         assets: s.assets,
         clips: s.clips,
         overlayVideos: s.overlayVideos,
@@ -483,7 +673,35 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         overlays: s.overlays,
         markers: s.markers,
         tracks: s.tracks,
-      });
+      };
+      const duration = getTotalTimelineDuration(
+        s.clips,
+        s.audioClips,
+        s.overlays,
+        s.imageOverlays,
+        s.overlayVideos
+      );
+      const thumb =
+        s.clips.find((c) => c.thumbnailUrl)?.thumbnailUrl ||
+        s.assets.find((a) => a.thumbnailUrl)?.thumbnailUrl;
+
+      await Promise.all([
+        saveWorkspaceSnapshot(snapshot),
+        saveLocalProject({
+          id: s.currentProjectId,
+          projectName: s.projectName,
+          folder: s.projectFolder || "General",
+          aspectRatio: s.aspectRatio,
+          fps: s.fps,
+          thumbnail: thumb,
+          duration: Number(duration.toFixed(2)),
+          clipCount: s.clips.length + s.overlayVideos.length + s.audioClips.length,
+          updatedAt,
+          driveFileId: s.driveProjectId,
+          cloudSynced: s.saveStatus === "cloud-saved" && Boolean(s.driveProjectId),
+          snapshot,
+        }),
+      ]);
       set({ saveStatus: "saved", lastSavedAt: updatedAt });
     } catch {
       set({ saveStatus: "error" });
@@ -493,7 +711,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   resetProject: async () => {
     await clearLocalWorkspace().catch(() => {});
     set({
+      currentProjectId: `proj_${crypto.randomUUID().slice(0, 8)}`,
       projectName: "Nuevo Proyecto",
+      projectFolder: "General",
+      driveProjectId: null,
       aspectRatio: "16:9",
       clips: [],
       overlayVideos: [],
@@ -705,9 +926,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       return {
         ...pushHistory(state),
         assets: mergedAssets,
+        currentProjectId: payload.projectId || `proj_${crypto.randomUUID().slice(0, 8)}`,
         projectName: payload.projectName || state.projectName,
+        projectFolder: payload.projectFolder || "General",
         aspectRatio: payload.aspectRatio || state.aspectRatio,
         fps: payload.fps || 30,
+        autoDucking: Boolean(payload.autoDucking),
         clips: restoredClips,
         overlayVideos: restoredOverlayVideos,
         audioClips: restoredAudio,
@@ -1640,7 +1864,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   exportProjectPayload: (opts) => {
     const {
+      currentProjectId,
       projectName,
+      projectFolder,
       aspectRatio,
       fps,
       clips,
@@ -1653,7 +1879,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     } = get();
     return {
       version: 6,
+      projectId: currentProjectId,
       projectName,
+      projectFolder,
       aspectRatio,
       fps: opts?.fps ?? fps,
       exportFormat: opts?.exportFormat ?? "mp4",

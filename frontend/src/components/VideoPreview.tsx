@@ -715,7 +715,7 @@ export function VideoPreview() {
       <div className="flex-1 w-full flex items-center justify-center p-3 min-h-0">
         <div
           ref={stageRef}
-          className={`relative bg-black rounded-lg overflow-hidden border border-zinc-800 shadow-[0_0_45px_rgba(0,0,0,0.85)] flex items-center justify-center select-none ${frameClass}`}
+          className={`relative viea-stage-dark bg-black rounded-lg overflow-hidden border border-zinc-800 shadow-[0_0_45px_rgba(0,0,0,0.85)] flex items-center justify-center select-none ${frameClass}`}
         >
           {activeHit && !tracks.V1.hidden ? (
             <>

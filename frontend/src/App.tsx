@@ -9,30 +9,48 @@ import { Timeline } from "./components/Timeline";
 import { SettingsModal } from "./components/SettingsModal";
 import { RenderModal } from "./components/RenderModal";
 import { CommandPalette } from "./components/CommandPalette";
-import { ProjectsModal } from "./components/ProjectsModal";
+import {
+  AuthGate,
+  clearSessionUnlocked,
+  isSessionUnlocked,
+} from "./components/AuthGate";
+import { ProjectsHub } from "./components/ProjectsHub";
 import { useEditorStore } from "./store/useEditorStore";
 import { importMediaFileWithPersistence } from "./utils/cloudSync";
 
+type AppView = "hub" | "editor";
+
 export default function App() {
+  const [unlocked, setUnlocked] = useState<boolean>(() => isSessionUnlocked());
+  const [view, setView] = useState<AppView>("hub");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<"appearance" | "cloud">("appearance");
   const [renderOpen, setRenderOpen] = useState(false);
   const [commandsOpen, setCommandsOpen] = useState(false);
-  const [projectsOpen, setProjectsOpen] = useState(false);
   const [globalDragging, setGlobalDragging] = useState(false);
 
-  // 1. Restaurar automáticamente la última edición guardada en IndexedDB al abrir la web
-  useEffect(() => {
-    useEditorStore.getState().hydrateFromIndexedDb();
-  }, []);
+  const openSettings = (tab: "appearance" | "cloud" = "appearance") => {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  };
 
-  // 2. Autoguardado automático en IndexedDB tras cada cambio (debounce 700 ms)
+  const handleLockSession = () => {
+    clearSessionUnlocked();
+    setView("hub");
+    setUnlocked(false);
+  };
+
+  // 1. Autoguardado automático en IndexedDB cuando el usuario está dentro del editor
   useEffect(() => {
+    if (!unlocked || view !== "editor") return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const unsubscribe = useEditorStore.subscribe((state, prev) => {
       if (!state.hydrated) return;
       const changed =
         state.projectName !== prev.projectName ||
+        state.projectFolder !== prev.projectFolder ||
         state.aspectRatio !== prev.aspectRatio ||
+        state.autoDucking !== prev.autoDucking ||
         state.assets !== prev.assets ||
         state.clips !== prev.clips ||
         state.overlayVideos !== prev.overlayVideos ||
@@ -59,10 +77,11 @@ export default function App() {
       window.removeEventListener("beforeunload", onBeforeUnload);
       if (timer) clearTimeout(timer);
     };
-  }, []);
+  }, [unlocked, view]);
 
-  // 3. Atajos de teclado Pro
+  // 2. Atajos de teclado Pro (activos únicamente en la vista del editor)
   useEffect(() => {
+    if (!unlocked || view !== "editor") return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -143,10 +162,11 @@ export default function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [unlocked, view]);
 
-  // 4. Drag & Drop global (guarda en IndexedDB + auto-sube a Google Drive en segundo plano)
+  // 3. Drag & Drop global (solo dentro del editor)
   useEffect(() => {
+    if (!unlocked || view !== "editor") return;
     let dragCounter = 0;
 
     const onDragEnter = (e: DragEvent) => {
@@ -186,20 +206,62 @@ export default function App() {
       window.removeEventListener("dragleave", onDragLeave);
       window.removeEventListener("drop", onDrop);
     };
-  }, []);
+  }, [unlocked, view]);
 
+  // PANTALLA 1: ACCESO CON CLAVE (VIEA GATE)
+  if (!unlocked) {
+    return (
+      <>
+        <AuthGate
+          onUnlocked={() => {
+            setUnlocked(true);
+            setView("hub");
+          }}
+          onOpenSettings={() => openSettings("appearance")}
+        />
+        {settingsOpen && (
+          <SettingsModal
+            initialTab={settingsTab}
+            onClose={() => setSettingsOpen(false)}
+          />
+        )}
+      </>
+    );
+  }
+
+  // PANTALLA 2: HUB DE MIS EDICIONES (ORGANIZAR, CONTINUAR, CREAR)
+  if (view === "hub") {
+    return (
+      <>
+        <ProjectsHub
+          onEnterEditor={() => setView("editor")}
+          onOpenSettings={() => openSettings("appearance")}
+          onLockSession={handleLockSession}
+        />
+        {settingsOpen && (
+          <SettingsModal
+            initialTab={settingsTab}
+            onClose={() => setSettingsOpen(false)}
+            onLockSession={handleLockSession}
+          />
+        )}
+      </>
+    );
+  }
+
+  // PANTALLA 3: ESTUDIO EDITOR VIEA
   return (
     <div className="h-screen w-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden relative">
       <Header
-        onOpenSettings={() => setSettingsOpen(true)}
+        onBackToHub={() => setView("hub")}
+        onOpenSettings={() => openSettings("appearance")}
         onOpenRender={() => setRenderOpen(true)}
         onOpenCommands={() => setCommandsOpen(true)}
-        onOpenProjects={() => setProjectsOpen(true)}
       />
 
       <main className="flex-1 flex min-h-0 overflow-hidden">
         <LeftRail />
-        <LeftPanel onOpenSettings={() => setSettingsOpen(true)} />
+        <LeftPanel onOpenSettings={() => openSettings("cloud")} />
         <VideoPreview />
         <Inspector />
       </main>
@@ -214,30 +276,30 @@ export default function App() {
               Suelta tus videos, audios o imágenes aquí
             </p>
             <p className="text-xs text-zinc-400">
-              Se autoguardan en este navegador y se suben a Google Drive en segundo plano
+              Se guardan en este proyecto y se sincronizan con Google Drive en segundo plano
             </p>
           </div>
         </div>
       )}
 
-      {projectsOpen && (
-        <ProjectsModal
-          onClose={() => setProjectsOpen(false)}
-          onOpenSettings={() => setSettingsOpen(true)}
-        />
-      )}
       {commandsOpen && (
         <CommandPalette
           onClose={() => setCommandsOpen(false)}
           onOpenRender={() => setRenderOpen(true)}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => openSettings("appearance")}
         />
       )}
-      {settingsOpen && <SettingsModal onClose={() => setSettingsOpen(false)} />}
+      {settingsOpen && (
+        <SettingsModal
+          initialTab={settingsTab}
+          onClose={() => setSettingsOpen(false)}
+          onLockSession={handleLockSession}
+        />
+      )}
       {renderOpen && (
         <RenderModal
           onClose={() => setRenderOpen(false)}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => openSettings("cloud")}
         />
       )}
     </div>
