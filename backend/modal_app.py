@@ -124,13 +124,16 @@ def generate_proxy_task(job_id: str, source_file_id: str, source_name: str) -> N
     memory=8192,
     timeout=1800,
     secrets=[app_secret],
+    volumes={"/cache": proxy_volume},
 )
 def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
+    import json
+    import shutil
     from drive_client import DriveClient
     from ffmpeg_engine import render_timeline
 
     try:
-        _update_job(job_id, status="running", progress=5, message="Preparando medios originales...")
+        _update_job(job_id, status="running", progress=5, message="Preparando archivos del proyecto...")
         drive = DriveClient()
         folders = drive.ensure_workspace()
 
@@ -149,7 +152,7 @@ def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
                 _update_job(
                     job_id,
                     progress=pct,
-                    message=f"Descargando archivo {i + 1}/{len(unique_ids)} desde Drive...",
+                    message=f"Cargando archivo {i + 1}/{len(unique_ids)}...",
                 )
                 dest = os.path.join(tmp, f"media_{i}.bin")
                 drive.download_file(sid, dest)
@@ -180,10 +183,11 @@ def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
                 progress_callback=on_progress,
             )
 
+            file_size = os.path.getsize(local_output)
             _update_job(
                 job_id,
                 progress=90,
-                message="Subiendo archivo final a Google Drive (04_Renderizados)...",
+                message="Preparando archivo para reproducción y descarga directa...",
             )
             uploaded = drive.upload_file(
                 local_output,
@@ -193,14 +197,41 @@ def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
                 overwrite=False,
             )
 
+            # Guardar copia inmediata en caché rápida (/cache/renders) para reproducir y descargar al instante
+            try:
+                renders_dir = Path("/cache/renders")
+                renders_dir.mkdir(parents=True, exist_ok=True)
+                cached_file = renders_dir / f"{uploaded['id']}.{ext}"
+                shutil.copy2(local_output, cached_file)
+                meta_file = renders_dir / f"{uploaded['id']}.meta.json"
+                meta_file.write_text(
+                    json.dumps(
+                        {
+                            "id": uploaded["id"],
+                            "name": uploaded["name"],
+                            "mimeType": mime,
+                            "ext": ext,
+                            "size": file_size,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                proxy_volume.commit()
+            except Exception:
+                pass
+
             _update_job(
                 job_id,
                 status="done",
                 progress=100,
-                message="¡Exportación completada y guardada en tu Google Drive!",
+                message="¡Listo! Ya puedes reproducir y descargar tu archivo aquí mismo.",
                 outputName=uploaded["name"],
                 driveFileId=uploaded["id"],
                 driveUrl=uploaded.get("webViewLink"),
+                fileSize=file_size,
+                mimeType=mime,
+                exportFormat=export_format,
                 meta=result_meta,
             )
     except Exception as exc:
@@ -350,7 +381,7 @@ def web_api():
 
     from drive_client import DriveClient
 
-    api = FastAPI(title="Mi Editor de Video API", version="3.0.3")
+    api = FastAPI(title="Mi Editor de Video API", version="3.1.0")
     api.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -372,7 +403,7 @@ def web_api():
 
     @api.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"ok": True, "service": APP_NAME, "version": "3.0.3"}
+        return {"ok": True, "service": APP_NAME, "version": "3.1.0"}
 
     @api.get("/api/drive/files", dependencies=[Depends(verify_secret)])
     def list_drive_files() -> dict[str, Any]:
@@ -625,6 +656,123 @@ def web_api():
         saved = drive.save_project(name, timeline)
         return {"saved": saved}
 
+    @api.get("/api/renders", dependencies=[Depends(verify_secret)])
+    def list_renders() -> dict[str, Any]:
+        drive = DriveClient()
+        return {"renders": drive.list_renders()}
+
+    @api.get("/api/renders/{file_id}/stream", dependencies=[Depends(verify_secret)])
+    def stream_render(
+        file_id: str,
+        request: Request,
+        download: int = Query(default=0),
+        name: str | None = Query(default=None),
+    ):
+        import json
+        from urllib.parse import quote
+
+        renders_dir = Path("/cache/renders")
+        renders_dir.mkdir(parents=True, exist_ok=True)
+        meta_path = renders_dir / f"{file_id}.meta.json"
+
+        def _find_cached() -> tuple[Path | None, dict[str, Any]]:
+            meta: dict[str, Any] = {}
+            if meta_path.exists():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except Exception:
+                    meta = {}
+            ext_candidates = [meta.get("ext")] if meta.get("ext") else []
+            ext_candidates.extend(["mp4", "mp3", "gif", "bin"])
+            for ext in ext_candidates:
+                if not ext:
+                    continue
+                p = renders_dir / f"{file_id}.{ext}"
+                if p.exists():
+                    return p, meta
+            return None, meta
+
+        cache_path, meta = _find_cached()
+        if not cache_path:
+            proxy_volume.reload()
+            cache_path, meta = _find_cached()
+
+        if not cache_path:
+            drive = DriveClient()
+            remote_meta = drive.get_file_meta(file_id)
+            mime_type = str(remote_meta.get("mimeType") or "video/mp4")
+            filename = str(remote_meta.get("name") or f"{file_id}.mp4")
+            if mime_type.startswith("audio/") or filename.lower().endswith(".mp3"):
+                ext = "mp3"
+            elif mime_type == "image/gif" or filename.lower().endswith(".gif"):
+                ext = "gif"
+            elif mime_type.startswith("video/") or filename.lower().endswith(".mp4"):
+                ext = "mp4"
+            else:
+                ext = "bin"
+            cache_path = renders_dir / f"{file_id}.{ext}"
+            drive.download_file(file_id, str(cache_path))
+            meta = {
+                "id": file_id,
+                "name": filename,
+                "mimeType": mime_type,
+                "ext": ext,
+                "size": cache_path.stat().st_size,
+            }
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            proxy_volume.commit()
+
+        filename = (name or meta.get("name") or cache_path.name).strip()
+        media_type = str(meta.get("mimeType") or "video/mp4")
+        file_size = cache_path.stat().st_size
+        range_header = request.headers.get("range")
+        start = 0
+        end = file_size - 1
+        is_partial = False
+
+        if range_header and range_header.startswith("bytes="):
+            is_partial = True
+            byte_range = range_header.replace("bytes=", "").split("-")
+            if byte_range[0]:
+                start = max(0, min(file_size - 1, int(byte_range[0])))
+            if len(byte_range) > 1 and byte_range[1]:
+                end = min(int(byte_range[1]), file_size - 1)
+            if end < start:
+                end = file_size - 1
+
+        chunk_len = max(0, end - start + 1)
+
+        def iter_render_file():
+            with open(cache_path, "rb") as f:
+                f.seek(start)
+                remaining = chunk_len
+                while remaining > 0:
+                    data = f.read(min(1024 * 1024, remaining))
+                    if not data:
+                        break
+                    remaining -= len(data)
+                    yield data
+
+        ascii_fallback = "".join(c if 32 <= ord(c) < 127 and c not in '"\\/' else "_" for c in filename) or "exportado.mp4"
+        encoded_utf8 = quote(filename)
+        disposition = "attachment" if download else "inline"
+
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(chunk_len),
+            "Cache-Control": "public, max-age=86400",
+            "Content-Disposition": f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_utf8}',
+        }
+        if is_partial:
+            headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+
+        return StreamingResponse(
+            iter_render_file(),
+            status_code=206 if is_partial else 200,
+            media_type=media_type,
+            headers=headers,
+        )
+
     @api.post("/api/render", dependencies=[Depends(verify_secret)])
     def start_render(timeline: dict[str, Any] = Body(...)) -> dict[str, Any]:
         export_format = str(timeline.get("exportFormat", "mp4")).lower()
@@ -637,7 +785,7 @@ def web_api():
             type="render",
             status="queued",
             progress=0,
-            message="Iniciando render en la nube...",
+            message="Preparando exportación...",
         )
         render_timeline_task.spawn(job_id, timeline)
         return {"jobId": job_id}

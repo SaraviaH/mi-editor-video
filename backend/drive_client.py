@@ -230,6 +230,39 @@ class DriveClient:
             if f.get("name", "").endswith(".json")
         ]
 
+    def list_renders(self) -> list[dict[str, Any]]:
+        folders = self.ensure_workspace()
+        files = self._list_folder(folders["renders"])
+        renders: list[dict[str, Any]] = []
+        for f in files:
+            mime = str(f.get("mimeType") or "")
+            if mime == "application/vnd.google-apps.folder":
+                continue
+            renders.append(
+                {
+                    "id": f["id"],
+                    "name": f.get("name") or "exportado.mp4",
+                    "mimeType": mime or "video/mp4",
+                    "size": int(f.get("size") or 0),
+                    "modifiedTime": f.get("modifiedTime"),
+                }
+            )
+        return renders
+
+    def get_file_meta(self, file_id: str) -> dict[str, Any]:
+        meta = (
+            self.service.files()
+            .get(fileId=file_id, fields="id, name, mimeType, size, modifiedTime")
+            .execute()
+        )
+        return {
+            "id": meta.get("id", file_id),
+            "name": meta.get("name") or f"{file_id}.mp4",
+            "mimeType": meta.get("mimeType") or "video/mp4",
+            "size": int(meta.get("size") or 0),
+            "modifiedTime": meta.get("modifiedTime"),
+        }
+
     def load_project(self, file_id: str) -> dict[str, Any]:
         request = self.service.files().get_media(fileId=file_id)
         buf = io.BytesIO()

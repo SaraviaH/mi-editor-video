@@ -2,6 +2,7 @@ import {
   CloudJobStatus,
   ConnectionSettings,
   MediaAsset,
+  RenderedFileItem,
   TimelineProjectPayload,
 } from "../types/editor";
 import { detectMediaKind, generateFallbackWaveform } from "../utils/media";
@@ -62,6 +63,27 @@ export function buildProxyStreamUrl(
     ? `?token=${encodeURIComponent(settings.appSecret)}`
     : "";
   return `${base}/api/proxy-stream/${encodeURIComponent(proxyId)}${tokenParam}`;
+}
+
+export function buildRenderStreamUrl(
+  settings: ConnectionSettings,
+  fileId: string,
+  opts?: { download?: boolean; name?: string }
+): string {
+  const base = settings.apiUrl.replace(/\/+$/, "");
+  const params = new URLSearchParams();
+  if (settings.appSecret) params.set("token", settings.appSecret);
+  if (opts?.download) params.set("download", "1");
+  if (opts?.name) params.set("name", opts.name);
+  const qs = params.toString();
+  return `${base}/api/renders/${encodeURIComponent(fileId)}/stream${qs ? `?${qs}` : ""}`;
+}
+
+export async function fetchRenderedFiles(
+  settings: ConnectionSettings
+): Promise<RenderedFileItem[]> {
+  const res = await apiFetch<{ renders: RenderedFileItem[] }>(settings, "/api/renders");
+  return res.renders || [];
 }
 
 async function apiFetch<T>(

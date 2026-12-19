@@ -309,6 +309,9 @@ export interface CloudJobStatus {
   driveUrl?: string;
   driveFileId?: string;
   outputName?: string;
+  fileSize?: number;
+  mimeType?: string;
+  exportFormat?: "mp4" | "mp3" | "gif";
   subtitles?: Array<{
     text: string;
     startTime: number;
@@ -317,6 +320,14 @@ export interface CloudJobStatus {
     sourceEnd?: number;
   }>;
   meta?: Record<string, unknown>;
+}
+
+export interface RenderedFileItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  modifiedTime?: string;
 }
 
 export interface ConnectionSettings {
