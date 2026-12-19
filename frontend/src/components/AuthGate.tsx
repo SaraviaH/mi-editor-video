@@ -205,12 +205,8 @@ export function AuthGate({
               <VieaLogo size="lg" showWordmark={false} />
             </div>
             <div>
-              <h1 className="text-xl font-black tracking-tight text-zinc-100">
-                Bienvenido a VIEA
-              </h1>
-              <p className="text-xs text-zinc-400 mt-1">
-                Ingresa tu PIN de 5 dígitos para continuar
-              </p>
+              <h1 className="text-xl font-black tracking-tight text-zinc-100">VIEA</h1>
+              <p className="text-xs text-zinc-400 mt-1">PIN de acceso</p>
             </div>
           </div>
 
@@ -248,7 +244,7 @@ export function AuthGate({
                 onChange={(e) => setRemember(e.target.checked)}
                 className="accent-cyan-500 rounded"
               />
-              <span>Mantener sesión abierta en este navegador</span>
+              <span>Recordar sesión</span>
             </label>
 
             {error && (
@@ -271,7 +267,7 @@ export function AuthGate({
               ) : (
                 <>
                   <ShieldCheck className="w-4 h-4" />
-                  <span>Entrar a mis proyectos</span>
+                  <span>Entrar</span>
                   <ArrowRight className="w-4 h-4" />
                 </>
               )}

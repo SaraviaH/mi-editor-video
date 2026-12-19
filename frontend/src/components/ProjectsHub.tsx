@@ -1,15 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Check,
+  Clapperboard,
   Clock,
-  Cloud,
-  CloudUpload,
   Copy,
   Edit3,
   Film,
   Folder,
   FolderPlus,
-  HardDrive,
   LayoutGrid,
   List,
   Loader2,
@@ -36,12 +34,12 @@ import {
   fetchDriveFiles,
   fetchDriveProjects,
   loadDriveProject,
-  saveProjectToDrive,
 } from "../services/api";
 import { useEditorStore } from "../store/useEditorStore";
 import { usePreferencesStore } from "../store/usePreferencesStore";
 import { AspectRatio } from "../types/editor";
 import { VieaLogo } from "./VieaLogo";
+import { GeneratedVideosView } from "./GeneratedVideosView";
 
 const DEFAULT_FOLDERS = [
   "General",
@@ -109,15 +107,15 @@ export function ProjectsHub({
     restoreFromProjectPayload,
     setDriveProjectId,
     persistNowToIndexedDb,
-    exportProjectPayload,
   } = useEditorStore();
   const { theme, setTheme } = usePreferencesStore();
 
+  const [hubTab, setHubTab] = useState<"projects" | "videos">("projects");
   const [localProjects, setLocalProjects] = useState<SavedProjectRecord[]>([]);
   const [driveProjects, setDriveProjects] = useState<DriveProjectItem[]>([]);
   const [customFolders, setCustomFolders] = useState<string[]>(loadCustomFolders);
   const [activeFolder, setActiveFolder] = useState<string>("__all__");
-  const [sourceFilter, setSourceFilter] = useState<"all" | "cloud" | "local">("all");
+  const [brokenThumbs, setBrokenThumbs] = useState<Record<string, boolean>>({});
   const [search, setSearch] = useState("");
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
   const [loading, setLoading] = useState(true);
@@ -238,14 +236,12 @@ export function ProjectsHub({
     const q = search.trim().toLowerCase();
     return unifiedProjects.filter((p) => {
       if (activeFolder !== "__all__" && p.folder !== activeFolder) return false;
-      if (sourceFilter === "cloud" && p.source === "local") return false;
-      if (sourceFilter === "local" && p.source === "drive") return false;
       if (q && !p.name.toLowerCase().includes(q) && !p.folder.toLowerCase().includes(q)) {
         return false;
       }
       return true;
     });
-  }, [unifiedProjects, activeFolder, sourceFilter, search]);
+  }, [unifiedProjects, activeFolder, search]);
 
   const handleOpenProject = async (proj: UnifiedProject) => {
     setBusyKey(proj.key);
@@ -286,31 +282,6 @@ export function ProjectsHub({
     setNewModalOpen(false);
     setNewName("");
     onEnterEditor();
-  };
-
-  const handleSyncToDrive = async (proj: UnifiedProject) => {
-    if (!hasCloud) {
-      showToast("Conecta tu clave de Modal en Ajustes para subir a Drive.");
-      onOpenSettings();
-      return;
-    }
-    if (!proj.localId) return;
-    setBusyKey(proj.key);
-    try {
-      await openLocalProjectById(proj.localId);
-      const payload = exportProjectPayload();
-      const saved = await saveProjectToDrive(connection, proj.name, payload);
-      await updateLocalProjectMeta(proj.localId, {
-        driveFileId: saved.id,
-        cloudSynced: true,
-      });
-      showToast(`«${proj.name}» respaldado en Google Drive. Ya puedes abrirlo desde cualquier PC.`);
-      await refreshAll();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "Error subiendo a Drive.");
-    } finally {
-      setBusyKey(null);
-    }
   };
 
   const handleDuplicate = async (proj: UnifiedProject) => {
@@ -440,17 +411,51 @@ export function ProjectsHub({
 
       {/* Cuerpo principal: Sidebar Carpetas + Grid de Proyectos */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Panel lateral de organización */}
-        <aside className="w-60 border-r border-zinc-800/90 bg-[#0c0c0f] p-4 flex flex-col gap-5 shrink-0 overflow-y-auto hidden md:flex">
+        {/* Panel lateral limpio: Ediciones / Videos + Carpetas */}
+        <aside className="w-56 border-r border-zinc-800/90 bg-[#0c0c0f] p-3.5 flex flex-col gap-4 shrink-0 overflow-y-auto hidden md:flex">
           <div className="space-y-1">
-            <div className="flex items-center justify-between px-2 mb-2">
+            <button
+              onClick={() => {
+                setHubTab("projects");
+                setActiveFolder("__all__");
+              }}
+              className={`w-full flex items-center justify-between px-2.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer ${
+                hubTab === "projects" && activeFolder === "__all__"
+                  ? "bg-cyan-500/15 text-cyan-300 border border-cyan-500/35"
+                  : "text-zinc-300 hover:bg-zinc-900 border border-transparent"
+              }`}
+            >
+              <span className="inline-flex items-center gap-2">
+                <Film className="w-4 h-4" />
+                Ediciones
+              </span>
+              <span className="text-[10px] font-mono opacity-75">
+                {unifiedProjects.length}
+              </span>
+            </button>
+
+            <button
+              onClick={() => setHubTab("videos")}
+              className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer ${
+                hubTab === "videos"
+                  ? "bg-cyan-500/15 text-cyan-300 border border-cyan-500/35"
+                  : "text-zinc-300 hover:bg-zinc-900 border border-transparent"
+              }`}
+            >
+              <Clapperboard className="w-4 h-4 text-cyan-400" />
+              <span>Videos</span>
+            </button>
+          </div>
+
+          <div className="space-y-1 pt-3 border-t border-zinc-800/80">
+            <div className="flex items-center justify-between px-2 mb-1.5">
               <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">
                 Carpetas
               </span>
               <button
                 onClick={() => setAddingFolder((v) => !v)}
                 className="text-zinc-400 hover:text-cyan-400 cursor-pointer"
-                title="Crear nueva carpeta"
+                title="Nueva carpeta"
               >
                 <FolderPlus className="w-3.5 h-3.5" />
               </button>
@@ -462,7 +467,7 @@ export function ProjectsHub({
                   value={newFolderInput}
                   onChange={(e) => setNewFolderInput(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && handleAddFolder()}
-                  placeholder="Nombre carpeta..."
+                  placeholder="Nombre..."
                   autoFocus
                   className="flex-1 min-w-0 bg-zinc-900 border border-zinc-700 rounded-lg px-2 py-1 text-xs text-zinc-100 outline-none"
                 />
@@ -475,31 +480,17 @@ export function ProjectsHub({
               </div>
             )}
 
-            <button
-              onClick={() => setActiveFolder("__all__")}
-              className={`w-full flex items-center justify-between px-2.5 py-2 rounded-xl text-xs font-medium transition cursor-pointer ${
-                activeFolder === "__all__"
-                  ? "bg-cyan-500/15 text-cyan-300 border border-cyan-500/30"
-                  : "text-zinc-300 hover:bg-zinc-900 border border-transparent"
-              }`}
-            >
-              <span className="inline-flex items-center gap-2">
-                <Film className="w-4 h-4" />
-                Todas las ediciones
-              </span>
-              <span className="text-[10px] font-mono opacity-75">
-                {unifiedProjects.length}
-              </span>
-            </button>
-
             {allFolders.map((folder) => {
               const count = unifiedProjects.filter((p) => p.folder === folder).length;
               return (
                 <button
                   key={folder}
-                  onClick={() => setActiveFolder(folder)}
+                  onClick={() => {
+                    setHubTab("projects");
+                    setActiveFolder(folder);
+                  }}
                   className={`w-full flex items-center justify-between px-2.5 py-2 rounded-xl text-xs font-medium transition cursor-pointer ${
-                    activeFolder === folder
+                    hubTab === "projects" && activeFolder === folder
                       ? "bg-cyan-500/15 text-cyan-300 border border-cyan-500/30"
                       : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900 border border-transparent"
                   }`}
@@ -513,57 +504,26 @@ export function ProjectsHub({
               );
             })}
           </div>
-
-          <div className="space-y-1.5 pt-4 border-t border-zinc-800/80">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 px-2">
-              Ubicación
-            </span>
-            {(
-              [
-                ["all", "Todos los proyectos", Film],
-                ["cloud", "En Google Drive (Nube)", Cloud],
-                ["local", "Guardados en este PC", HardDrive],
-              ] as const
-            ).map(([id, label, Icon]) => (
-              <button
-                key={id}
-                onClick={() => setSourceFilter(id)}
-                className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs transition cursor-pointer ${
-                  sourceFilter === id
-                    ? "bg-zinc-800 text-zinc-100 font-semibold"
-                    : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5 text-cyan-400" />
-                <span>{label}</span>
-              </button>
-            ))}
-          </div>
-
-          <div className="mt-auto rounded-2xl border border-zinc-800 bg-zinc-900/60 p-3 space-y-1.5 text-[11px] text-zinc-400">
-            <div className="flex items-center gap-1.5 font-semibold text-zinc-200">
-              <Cloud className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Respaldo automático activo</span>
-            </div>
-            <p className="leading-relaxed">
-              Tus ediciones se guardan automáticamente para que puedas continuar y
-              exportar desde cualquier computadora.
-            </p>
-          </div>
         </aside>
 
-        {/* Área principal de proyectos */}
+        {/* Área principal: Videos generados O Mis Ediciones */}
+        {hubTab === "videos" ? (
+          <GeneratedVideosView />
+        ) : (
         <main className="flex-1 overflow-y-auto p-5 sm:p-7 space-y-5">
-          {/* Título + filtros rápidos + vista */}
+          {/* Título + vista */}
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
+            <div className="flex items-center gap-3">
               <h1 className="text-lg font-bold text-zinc-100">
-                {activeFolder === "__all__" ? "Mis Ediciones" : `Carpeta: ${activeFolder}`}
+                {activeFolder === "__all__" ? "Mis Ediciones" : activeFolder}
               </h1>
-              <p className="text-xs text-zinc-400">
-                {filteredProjects.length} proyecto(s) de edición listo(s) para continuar o
-                exportar
-              </p>
+              <button
+                onClick={() => setHubTab("videos")}
+                className="md:hidden inline-flex items-center gap-1.5 text-xs font-semibold bg-zinc-900 border border-zinc-800 text-cyan-300 px-3 py-1 rounded-xl cursor-pointer"
+              >
+                <Clapperboard className="w-3.5 h-3.5" />
+                <span>Videos</span>
+              </button>
             </div>
 
             <div className="flex items-center gap-2">
@@ -621,20 +581,14 @@ export function ProjectsHub({
                 <VieaLogo size="lg" showWordmark={false} />
               </div>
               <div className="space-y-1">
-                <h2 className="text-base font-bold text-zinc-100">
-                  Aún no hay ediciones en esta vista
-                </h2>
-                <p className="text-xs text-zinc-400 max-w-sm mx-auto leading-relaxed">
-                  Crea tu primer proyecto de video en VIEA. Todo lo que edites se guardará
-                  aquí automáticamente para que puedas continuar cuando quieras.
-                </p>
+                <h2 className="text-base font-bold text-zinc-100">Sin proyectos aún</h2>
               </div>
               <button
                 onClick={() => setNewModalOpen(true)}
                 className="viea-btn-primary inline-flex items-center gap-2 text-xs font-bold px-5 py-2.5 rounded-xl cursor-pointer shadow-md"
               >
                 <Plus className="w-4 h-4" />
-                <span>Crear mi primer proyecto</span>
+                <span>Nuevo Proyecto</span>
               </button>
             </div>
           ) : viewMode === "grid" ? (
@@ -652,19 +606,17 @@ export function ProjectsHub({
                       onClick={() => !isBusy && handleOpenProject(proj)}
                       className="aspect-video viea-stage-dark bg-zinc-950 relative overflow-hidden cursor-pointer flex items-center justify-center"
                     >
-                      {proj.thumbnail ? (
+                      {proj.thumbnail && !brokenThumbs[proj.key] ? (
                         <img
                           src={proj.thumbnail}
-                          alt={proj.name}
+                          alt=""
+                          onError={() =>
+                            setBrokenThumbs((prev) => ({ ...prev, [proj.key]: true }))
+                          }
                           className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
                         />
                       ) : (
-                        <div className="flex flex-col items-center gap-1.5 text-zinc-500">
-                          <Film className="w-8 h-8 opacity-40" />
-                          <span className="text-[10px] font-mono uppercase">
-                            {proj.source === "drive" ? "Proyecto en Drive" : "Sin clips aún"}
-                          </span>
-                        </div>
+                        <Film className="w-8 h-8 text-zinc-700" />
                       )}
 
                       {/* Overlay botón play al pasar el mouse */}
@@ -675,7 +627,7 @@ export function ProjectsHub({
                           ) : (
                             <Play className="w-3.5 h-3.5 fill-current" />
                           )}
-                          Continuar
+                          Abrir
                         </span>
                       </div>
 
@@ -688,26 +640,6 @@ export function ProjectsHub({
                           {formatDuration(proj.duration)}
                         </span>
                       )}
-                      <span
-                        className={`absolute top-2 right-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold ${
-                          proj.source === "both"
-                            ? "bg-emerald-500/85 text-zinc-950"
-                            : proj.source === "drive"
-                              ? "bg-cyan-500/85 text-zinc-950"
-                              : "bg-zinc-800/90 text-zinc-200"
-                        }`}
-                      >
-                        {proj.source === "local" ? (
-                          <>
-                            <HardDrive className="w-2.5 h-2.5" /> Local
-                          </>
-                        ) : (
-                          <>
-                            <Cloud className="w-2.5 h-2.5" />{" "}
-                            {proj.source === "both" ? "Nube + Local" : "En Drive"}
-                          </>
-                        )}
-                      </span>
                     </div>
 
                     {/* Detalles */}
@@ -793,30 +725,19 @@ export function ProjectsHub({
                           <span>Abrir</span>
                         </button>
 
-                        {proj.localId && proj.source === "local" && (
-                          <button
-                            onClick={() => handleSyncToDrive(proj)}
-                            disabled={isBusy}
-                            className="p-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-300 cursor-pointer"
-                            title="Subir edición a Google Drive para continuar desde otro dispositivo"
-                          >
-                            <CloudUpload className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-
                         {proj.localId && (
                           <>
                             <button
                               onClick={() => handleDuplicate(proj)}
                               className="p-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-400 hover:text-zinc-100 cursor-pointer"
-                              title="Duplicar edición"
+                              title="Duplicar"
                             >
                               <Copy className="w-3.5 h-3.5" />
                             </button>
                             <button
                               onClick={() => handleDelete(proj)}
                               className="p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-rose-400 cursor-pointer"
-                              title="Eliminar edición local"
+                              title="Eliminar"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -890,6 +811,7 @@ export function ProjectsHub({
             </div>
           )}
         </main>
+        )}
       </div>
 
       {/* Modal Crear Nuevo Proyecto */}

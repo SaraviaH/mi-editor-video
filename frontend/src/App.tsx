@@ -14,6 +14,7 @@ import {
   isSessionUnlocked,
 } from "./components/AuthGate";
 import { ProjectsHub } from "./components/ProjectsHub";
+import { GeneratedVideosView } from "./components/GeneratedVideosView";
 import { useEditorStore } from "./store/useEditorStore";
 import { importMediaFileWithPersistence } from "./utils/cloudSync";
 
@@ -22,6 +23,7 @@ type AppView = "hub" | "editor";
 export default function App() {
   const [unlocked, setUnlocked] = useState<boolean>(() => isSessionUnlocked());
   const [view, setView] = useState<AppView>("hub");
+  const [editorSection, setEditorSection] = useState<"edit" | "videos">("edit");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [renderOpen, setRenderOpen] = useState(false);
   const [commandsOpen, setCommandsOpen] = useState(false);
@@ -254,30 +256,41 @@ export default function App() {
   return (
     <div className="h-screen w-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden relative">
       <Header
-        onBackToHub={() => setView("hub")}
+        onBackToHub={() => {
+          setEditorSection("edit");
+          setView("hub");
+        }}
         onOpenSettings={openSettings}
         onOpenRender={() => setRenderOpen(true)}
         onOpenCommands={() => setCommandsOpen(true)}
+        activeSection={editorSection}
+        onToggleSection={() =>
+          setEditorSection((s) => (s === "videos" ? "edit" : "videos"))
+        }
       />
 
-      <main className="flex-1 flex min-h-0 overflow-hidden">
-        <LeftRail />
-        <LeftPanel onOpenSettings={openSettings} />
-        <VideoPreview />
-      </main>
+      {editorSection === "videos" ? (
+        <GeneratedVideosView
+          onBack={() => setEditorSection("edit")}
+          backLabel="Volver al editor"
+        />
+      ) : (
+        <>
+          <main className="flex-1 flex min-h-0 overflow-hidden">
+            <LeftRail />
+            <LeftPanel onOpenSettings={openSettings} />
+            <VideoPreview />
+          </main>
 
-      <Timeline />
+          <Timeline />
+        </>
+      )}
 
       {globalDragging && (
         <div className="fixed inset-0 z-40 pointer-events-none bg-cyan-950/55 backdrop-blur-[2px] border-4 border-dashed border-cyan-400 flex items-center justify-center">
           <div className="bg-zinc-950/90 border border-cyan-500/50 rounded-2xl px-8 py-6 text-center shadow-2xl space-y-2">
             <UploadCloud className="w-10 h-10 text-cyan-400 mx-auto" />
-            <p className="text-base font-semibold text-white">
-              Suelta tus videos, audios o imágenes aquí
-            </p>
-            <p className="text-xs text-zinc-400">
-              Se guardan en este proyecto y se respaldan automáticamente
-            </p>
+            <p className="text-base font-semibold text-white">Suelta tus archivos aquí</p>
           </div>
         </div>
       )}

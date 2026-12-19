@@ -347,12 +347,8 @@ export function MediaBin({
             <div className="w-10 h-10 rounded-full bg-zinc-900 border border-zinc-800 mx-auto flex items-center justify-center">
               <Upload className="w-4 h-4 text-cyan-400" />
             </div>
-            <p className="text-xs font-medium text-zinc-200">
-              Arrastra videos, audios o logos aquí
-            </p>
-            <p className="text-[11px] text-zinc-500 leading-relaxed">
-              Se guardan solos en este navegador y (si conectaste Modal) se suben a tu
-              Google Drive en segundo plano.
+            <p className="text-xs font-medium text-zinc-300">
+              Arrastra tus archivos aquí
             </p>
           </div>
         ) : (
