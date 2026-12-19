@@ -4,11 +4,13 @@ import {
   Check,
   Columns2,
   Crop,
+  Ellipsis,
+  Expand,
   Grid,
+  Hand,
   Loader2,
   Maximize2,
-  PanelRightClose,
-  PanelRightOpen,
+  Minimize2,
   Pause,
   Play,
   RotateCcw,
@@ -17,6 +19,8 @@ import {
   Snowflake,
   Volume2,
   VolumeX,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import {
   getAudioClipDuration,
@@ -55,7 +59,7 @@ export function VideoPreview() {
     playbackSpeed,
     showSafeArea,
     masterVolume,
-    rightPanelOpen,
+    expandedPreview,
     selectedOverlayId,
     selectedImageId,
     selectedVideoOverlayId,
@@ -63,7 +67,7 @@ export function VideoPreview() {
     setIsPlaying,
     setShowSafeArea,
     setMasterVolume,
-    toggleRightPanel,
+    toggleExpandedPreview,
     selectOverlay,
     selectImage,
     selectVideoOverlay,
@@ -78,6 +82,7 @@ export function VideoPreview() {
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const pipVideoRef = useRef<HTMLVideoElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const audioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
 
@@ -98,6 +103,37 @@ export function VideoPreview() {
     x: false,
     y: false,
   });
+
+  // Zoom y desplazamiento estrictamente visuales de la previsualización (NO afecta al exportado)
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 900, h: 480 });
+  const [viewZoom, setViewZoom] = useState<number>(1);
+  const [viewPan, setViewPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [panMode, setPanMode] = useState<boolean>(false);
+  const [isPanningView, setIsPanningView] = useState<boolean>(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState<boolean>(false);
+
+  // Medición en vivo del espacio disponible para escalar el video al máximo sin deformar
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setViewportSize({ w: rect.width, h: rect.height });
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const close = () => setMoreMenuOpen(false);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, [moreMenuOpen]);
 
   // Precargar proxies remotos en memoria (Blob URL local) para scrubbing instantáneo a 0 ms
   useEffect(() => {
@@ -757,8 +793,82 @@ export function VideoPreview() {
     window.addEventListener("mouseup", onUp);
   };
 
-  // Arrastre interactivo del video V1 sobre el lienzo (Pan X / Y)
+  // Cálculo exacto del tamaño máximo del lienzo dentro del contenedor (sin recortes artificiales ni deformación)
+  const targetAspect =
+    aspectRatio === "9:16" ? 9 / 16 : aspectRatio === "1:1" ? 1 : 16 / 9;
+  const availW = Math.max(180, viewportSize.w - 16);
+  const availH = Math.max(140, viewportSize.h - 16);
+  let fittedW = availW;
+  let fittedH = fittedW / targetAspect;
+  if (fittedH > availH) {
+    fittedH = availH;
+    fittedW = fittedH * targetAspect;
+  }
+  const stageWidthPx = Math.round(fittedW);
+  const stageHeightPx = Math.round(fittedH);
+
+  const clampPan = (x: number, y: number, z: number) => {
+    if (z <= 1.001) return { x: 0, y: 0 };
+    const maxX = Math.max(100, Math.round((stageWidthPx * z - availW) / 2 + 120));
+    const maxY = Math.max(80, Math.round((stageHeightPx * z - availH) / 2 + 120));
+    return {
+      x: Math.max(-maxX, Math.min(maxX, x)),
+      y: Math.max(-maxY, Math.min(maxY, y)),
+    };
+  };
+
+  const applyViewZoom = (nextZoom: number) => {
+    const clamped = Math.max(0.5, Math.min(4, Math.round(nextZoom * 100) / 100));
+    setViewZoom(clamped);
+    if (clamped <= 1) {
+      setViewPan({ x: 0, y: 0 });
+      setPanMode(false);
+    } else {
+      setViewPan((prev) => clampPan(prev.x, prev.y, clamped));
+    }
+  };
+
+  const resetViewportView = () => {
+    setViewZoom(1);
+    setViewPan({ x: 0, y: 0 });
+    setPanMode(false);
+  };
+
+  const startViewportPan = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const initPan = { ...viewPan };
+    setIsPanningView(true);
+
+    const onMove = (ev: MouseEvent) => {
+      const next = clampPan(
+        initPan.x + (ev.clientX - startX),
+        initPan.y + (ev.clientY - startY),
+        viewZoom
+      );
+      setViewPan(next);
+    };
+
+    const onUp = () => {
+      setIsPanningView(false);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  // Arrastre interactivo del video V1 sobre el lienzo (o desplazamiento de vista si hay Zoom > 100%)
   const startVideoPanDrag = (e: React.MouseEvent) => {
+    if (e.button === 1 || ((viewZoom > 1 || panMode) && !cropMode && e.button === 0)) {
+      if (e.target === e.currentTarget || panMode || e.button === 1) {
+        startViewportPan(e);
+        return;
+      }
+    }
     if (!activeHit || cropMode || e.button !== 0) return;
     if (e.target !== e.currentTarget) return;
     e.preventDefault();
@@ -873,13 +983,6 @@ export function VideoPreview() {
       el.requestFullscreen?.().catch(() => {});
     }
   };
-
-  const frameClass =
-    aspectRatio === "9:16"
-      ? "aspect-[9/16] h-full max-h-[340px]"
-      : aspectRatio === "1:1"
-        ? "aspect-square h-full max-h-[330px]"
-        : "aspect-video w-full max-w-[660px]";
 
   const fontClass: Record<"sans" | "serif" | "mono", string> = {
     sans: "font-sans",
@@ -1012,20 +1115,25 @@ export function VideoPreview() {
         </defs>
       </svg>
 
-      <div className="h-10 border-b border-zinc-800/80 px-3 flex items-center justify-between text-[11px] shrink-0 gap-2 bg-[#0c0c10]">
+      {/* Barra superior compacta y despejada del lienzo */}
+      <div className="h-9 border-b border-zinc-800/80 px-3 flex items-center justify-between text-[11px] shrink-0 gap-2 bg-[#0c0c10]">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="font-bold uppercase tracking-wider text-zinc-300">Lienzo</span>
-          <span className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 font-mono text-[10px] text-cyan-400">
+          <span className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 font-mono text-[10px] text-cyan-400 shrink-0">
             {aspectRatio} · {fps}fps
           </span>
           {hasQualityBoost && (
-            <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 font-mono text-[10px] text-emerald-300 font-semibold">
+            <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 font-mono text-[10px] text-emerald-300 font-semibold shrink-0">
               HD+
             </span>
           )}
           {playbackSpeed > 1 && isPlaying && (
-            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 font-mono text-[10px] text-amber-300">
+            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 font-mono text-[10px] text-amber-300 shrink-0">
               {playbackSpeed}x
+            </span>
+          )}
+          {viewZoom !== 1 && (
+            <span className="hidden sm:inline-flex items-center gap-1 text-[10px] text-cyan-300 bg-cyan-500/10 border border-cyan-500/30 px-2 py-0.5 rounded truncate">
+              Vista {Math.round(viewZoom * 100)}% · Solo previsualización
             </span>
           )}
           {snapFeedback && (
@@ -1035,46 +1143,28 @@ export function VideoPreview() {
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             onClick={() => {
               setCompareMode(false);
               setCropMode((v) => !v);
             }}
             disabled={!activeHit}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-semibold transition cursor-pointer disabled:opacity-35 ${
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition cursor-pointer disabled:opacity-35 ${
               cropMode
-                ? "bg-cyan-500 text-zinc-950 border-cyan-400"
+                ? "bg-cyan-500 text-zinc-950 border-cyan-400 font-semibold"
                 : "bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-200"
             }`}
-            title="Recorte interactivo: arrastra los bordes sobre el video para ocultar marcador o HUD"
+            title="Recorte interactivo directo sobre el lienzo"
           >
             <Crop className="w-3.5 h-3.5" />
-            <span>{cropMode ? "Terminar recorte" : "Recortar"}</span>
-          </button>
-
-          <button
-            onClick={handleFreezeFrame}
-            disabled={!activeHit}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-200 text-[11px] font-medium transition cursor-pointer disabled:opacity-35"
-          >
-            <Snowflake className="w-3.5 h-3.5 text-cyan-400" />
-            <span>Congelar</span>
-          </button>
-
-          <button
-            onClick={handleDownloadSnapshot}
-            disabled={!activeHit}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-200 text-[11px] font-medium transition cursor-pointer disabled:opacity-35"
-          >
-            <Camera className="w-3.5 h-3.5 text-amber-400" />
-            <span>Captura PNG</span>
+            <span>{cropMode ? "Terminar" : "Recortar"}</span>
           </button>
 
           <button
             onClick={() => setCompareMode((v) => !v)}
             disabled={!activeHit}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium transition cursor-pointer disabled:opacity-35 ${
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition cursor-pointer disabled:opacity-35 ${
               compareMode
                 ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-300"
                 : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800"
@@ -1082,53 +1172,146 @@ export function VideoPreview() {
             title="Comparar Original vs Editado (Color + HD+)"
           >
             <Columns2 className="w-3.5 h-3.5" />
-            <span>Comparar</span>
+            <span className="hidden md:inline">Comparar</span>
           </button>
 
           <button
             onClick={() => setShowSafeArea(!showSafeArea)}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium transition cursor-pointer ${
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition cursor-pointer ${
               showSafeArea
                 ? "bg-cyan-500/15 border-cyan-500/40 text-cyan-300"
                 : "bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800"
             }`}
+            title="Mostrar u ocultar guías de encuadre"
           >
             <Grid className="w-3.5 h-3.5" />
-            <span>Guías</span>
+            <span className="hidden lg:inline">Guías</span>
+          </button>
+
+          {/* Menú compacto para utilidades secundarias (sin eliminar ninguna función) */}
+          <div className="relative">
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                setMoreMenuOpen((v) => !v);
+              }}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300 text-[11px] font-medium transition cursor-pointer"
+              title="Más herramientas del lienzo (Congelar fotograma, Captura PNG)"
+            >
+              <Ellipsis className="w-3.5 h-3.5" />
+            </button>
+            {moreMenuOpen && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute right-0 top-full mt-1 w-48 rounded-xl border border-zinc-700/80 bg-zinc-950/95 backdrop-blur-md shadow-2xl p-1 z-50 text-xs"
+              >
+                <button
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    handleFreezeFrame();
+                  }}
+                  disabled={!activeHit}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-zinc-200 hover:bg-zinc-800 cursor-pointer disabled:opacity-40"
+                >
+                  <Snowflake className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>Congelar fotograma</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    handleDownloadSnapshot();
+                  }}
+                  disabled={!activeHit}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-zinc-200 hover:bg-zinc-800 cursor-pointer disabled:opacity-40"
+                >
+                  <Camera className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Guardar captura PNG</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <button
+            onClick={toggleExpandedPreview}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition cursor-pointer ${
+              expandedPreview
+                ? "bg-cyan-500/20 border-cyan-400/50 text-cyan-300"
+                : "bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300"
+            }`}
+            title={
+              expandedPreview
+                ? "Volver al tamaño estándar de la interfaz"
+                : "Ampliar el área de previsualización del video"
+            }
+          >
+            {expandedPreview ? (
+              <Minimize2 className="w-3.5 h-3.5" />
+            ) : (
+              <Expand className="w-3.5 h-3.5" />
+            )}
+            <span className="hidden sm:inline">
+              {expandedPreview ? "Normal" : "Ampliar"}
+            </span>
           </button>
 
           <button
             onClick={handleToggleFullscreen}
             disabled={!activeHit}
-            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300 text-[11px] font-medium transition cursor-pointer disabled:opacity-35"
-            title="Ver lienzo en pantalla completa"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300 text-[11px] font-medium transition cursor-pointer disabled:opacity-35"
+            title="Ver video en pantalla completa"
           >
             <Maximize2 className="w-3.5 h-3.5 text-zinc-300" />
-          </button>
-
-          <button
-            onClick={toggleRightPanel}
-            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300 text-[11px] font-medium transition cursor-pointer"
-          >
-            {rightPanelOpen ? (
-              <PanelRightClose className="w-3.5 h-3.5 text-zinc-400" />
-            ) : (
-              <PanelRightOpen className="w-3.5 h-3.5 text-cyan-400" />
-            )}
-            <span className="hidden xl:inline">Inspector</span>
           </button>
         </div>
       </div>
 
-      {/* Lienzo */}
-      <div className="flex-1 w-full flex items-center justify-center p-3 min-h-0">
+      {/* Lienzo principal maximizado con zoom y desplazamiento solo visual */}
+      <div
+        ref={viewportRef}
+        onWheel={(e) => {
+          if (e.ctrlKey || e.metaKey) {
+            e.preventDefault();
+            applyViewZoom(viewZoom + (e.deltaY < 0 ? 0.15 : -0.15));
+          }
+        }}
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget && (viewZoom > 1 || panMode || e.button === 1)) {
+            startViewportPan(e);
+          }
+        }}
+        className={`flex-1 w-full flex items-center justify-center p-2 min-h-0 overflow-hidden relative bg-[#07070a] ${
+          isPanningView
+            ? "cursor-grabbing"
+            : viewZoom > 1 || panMode
+              ? "cursor-grab"
+              : ""
+        }`}
+      >
         <div
-          ref={stageRef}
-          onMouseDown={startVideoPanDrag}
-          className={`relative viea-stage-dark bg-black rounded-lg overflow-hidden border border-zinc-800 shadow-[0_0_45px_rgba(0,0,0,0.85)] flex items-center justify-center select-none ${
-            !cropMode && activeHit ? "cursor-grab active:cursor-grabbing" : ""
-          } ${frameClass}`}
+          style={{
+            transform: `translate3d(${viewPan.x}px, ${viewPan.y}px, 0) scale(${viewZoom})`,
+            transformOrigin: "center center",
+            transition: isPanningView ? "none" : "transform 110ms ease-out",
+          }}
+          className="flex items-center justify-center shrink-0"
         >
+          <div
+            ref={stageRef}
+            onMouseDown={startVideoPanDrag}
+            style={{
+              width: `${stageWidthPx}px`,
+              height: `${stageHeightPx}px`,
+            }}
+            className={`relative viea-stage-dark bg-black rounded-lg overflow-hidden border border-zinc-800/90 shadow-[0_0_50px_rgba(0,0,0,0.9)] flex items-center justify-center select-none ${
+              isPanningView
+                ? "cursor-grabbing"
+                : viewZoom > 1 || panMode
+                  ? "cursor-grab"
+                  : !cropMode && activeHit
+                    ? "cursor-grab active:cursor-grabbing"
+                    : ""
+            }`}
+          >
           {/* Fondo Blur Fill (para videos horizontales en formato 9:16 o 1:1 sin barras negras) */}
           {activeHit && !tracks.V1.hidden && activeHit.clip.fitMode === "blur-fill" && (
             <div
@@ -1504,17 +1687,60 @@ export function VideoPreview() {
             );
           })}
         </div>
-      </div>
-
-      {/* Transporte */}
-      <div className="h-11 border-t border-zinc-800/80 bg-[#0d0d11] px-4 flex items-center justify-between gap-3 shrink-0">
-        <div className="font-mono text-xs tabular-nums flex items-center gap-1.5">
-          <span className="text-cyan-400 font-semibold">{formatSMPTE(currentTime, fps)}</span>
-          <span className="text-zinc-600">/</span>
-          <span className="text-zinc-400">{formatSMPTE(totalDuration, fps)}</span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        {/* Aviso flotante de desplazamiento cuando el zoom visual está activo */}
+        {viewZoom > 1 && (
+          <div className="viea-keep-white absolute bottom-2.5 left-1/2 -translate-x-1/2 z-40 inline-flex items-center gap-2 px-3 py-1 rounded-full bg-zinc-950/90 border border-cyan-500/40 text-[10px] text-cyan-200 shadow-xl backdrop-blur-sm">
+            <Hand className="w-3 h-3 text-cyan-400" />
+            <span>Arrastra para mover la vista ({Math.round(viewZoom * 100)}%)</span>
+            <button
+              onClick={resetViewportView}
+              className="px-1.5 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-200 font-semibold cursor-pointer"
+            >
+              Restablecer
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Barra de transporte + Zoom visual de previsualización (solo afecta la vista del editor) */}
+      <div className="h-10 border-t border-zinc-800/80 bg-[#0d0d11] px-3 flex items-center justify-between gap-2 shrink-0">
+        {/* Izquierda: Timecode + Volumen maestro */}
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="font-mono text-xs tabular-nums flex items-center gap-1 shrink-0">
+            <span className="text-cyan-400 font-semibold">{formatSMPTE(currentTime, fps)}</span>
+            <span className="text-zinc-600">/</span>
+            <span className="text-zinc-400">{formatSMPTE(totalDuration, fps)}</span>
+          </div>
+
+          <div className="hidden md:flex items-center gap-1.5">
+            <button
+              onClick={() => setMasterVolume(masterVolume > 0 ? 0 : 1)}
+              className="text-zinc-400 hover:text-zinc-200 cursor-pointer"
+              title="Silenciar / Activar volumen de reproducción"
+            >
+              {masterVolume === 0 ? (
+                <VolumeX className="w-3.5 h-3.5 text-rose-400" />
+              ) : (
+                <Volume2 className="w-3.5 h-3.5" />
+              )}
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={masterVolume}
+              onChange={(e) => setMasterVolume(Number(e.target.value))}
+              className="w-16 accent-cyan-500"
+              title="Volumen de previsualización"
+            />
+          </div>
+        </div>
+
+        {/* Centro: Controles de reproducción */}
+        <div className="flex items-center gap-1 shrink-0">
           <button
             onClick={() => {
               setIsPlaying(false);
@@ -1535,13 +1761,13 @@ export function VideoPreview() {
           <button
             onClick={togglePlay}
             disabled={totalDuration <= 0}
-            className="w-8 h-8 rounded-full bg-cyan-500 hover:bg-cyan-400 text-zinc-950 flex items-center justify-center transition cursor-pointer disabled:opacity-35 shadow-md"
+            className="w-7 h-7 rounded-full bg-cyan-500 hover:bg-cyan-400 text-zinc-950 flex items-center justify-center transition cursor-pointer disabled:opacity-35 shadow-md"
             title="Reproducir / Pausar (Espacio / K / L)"
           >
             {isPlaying ? (
-              <Pause className="w-4 h-4 fill-current" />
+              <Pause className="w-3.5 h-3.5 fill-current" />
             ) : (
-              <Play className="w-4 h-4 fill-current ml-0.5" />
+              <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
             )}
           </button>
           <button
@@ -1553,26 +1779,61 @@ export function VideoPreview() {
           </button>
         </div>
 
-        <div className="flex items-center gap-1.5 w-28 justify-end">
+        {/* Derecha: Zoom visual de la vista previa (50% - 400%) + Mano + Restablecer */}
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
-            onClick={() => setMasterVolume(masterVolume > 0 ? 0 : 1)}
-            className="text-zinc-400 hover:text-zinc-200 cursor-pointer"
+            onClick={() => setPanMode((v) => !v)}
+            disabled={viewZoom <= 1}
+            className={`p-1 rounded-md border text-[10px] transition cursor-pointer disabled:opacity-30 ${
+              panMode || viewZoom > 1
+                ? "bg-cyan-500/15 border-cyan-500/40 text-cyan-300"
+                : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+            }`}
+            title="Arrastrar para desplazar el video ampliado"
           >
-            {masterVolume === 0 ? (
-              <VolumeX className="w-3.5 h-3.5 text-rose-400" />
-            ) : (
-              <Volume2 className="w-3.5 h-3.5" />
-            )}
+            <Hand className="w-3.5 h-3.5" />
           </button>
+
+          <button
+            onClick={() => applyViewZoom(viewZoom - 0.25)}
+            className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+            title="Alejar vista previa"
+          >
+            <ZoomOut className="w-3.5 h-3.5" />
+          </button>
+
           <input
             type="range"
-            min={0}
-            max={1}
-            step={0.05}
-            value={masterVolume}
-            onChange={(e) => setMasterVolume(Number(e.target.value))}
-            className="w-20 accent-cyan-500"
+            min={50}
+            max={400}
+            step={5}
+            value={Math.round(viewZoom * 100)}
+            onChange={(e) => applyViewZoom(Number(e.target.value) / 100)}
+            className="w-20 sm:w-24 accent-cyan-400 cursor-pointer"
+            title="Zoom de previsualización (solo visual, no altera el video exportado)"
+            aria-label="Zoom de previsualización"
           />
+
+          <button
+            onClick={() => applyViewZoom(viewZoom + 0.25)}
+            className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+            title="Acercar vista previa"
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+          </button>
+
+          <span className="font-mono text-[10px] text-cyan-300 w-9 text-right tabular-nums">
+            {Math.round(viewZoom * 100)}%
+          </span>
+
+          <button
+            onClick={resetViewportView}
+            disabled={viewZoom === 1 && viewPan.x === 0 && viewPan.y === 0}
+            className="px-2 py-0.5 rounded-md border text-[10px] font-medium transition cursor-pointer disabled:opacity-35 bg-zinc-900 hover:bg-zinc-800 border-zinc-700/80 text-zinc-200"
+            title="Restablecer zoom y posición de la vista previa (100%)"
+          >
+            Restablecer
+          </button>
         </div>
       </div>
     </section>

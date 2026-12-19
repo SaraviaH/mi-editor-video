@@ -29,7 +29,7 @@ export function LeftRail() {
   return (
     <nav
       aria-label="Herramientas principales"
-      className="w-[74px] border-r border-zinc-800/90 bg-[#09090c] flex flex-col items-center py-2.5 gap-1.5 shrink-0 select-none"
+      className="w-[58px] border-r border-zinc-800/90 bg-[#09090c] flex flex-col items-center py-2 gap-1 shrink-0 select-none"
     >
       {RAIL_ITEMS.map((item) => {
         const Icon = item.icon;
@@ -38,7 +38,7 @@ export function LeftRail() {
           <button
             key={item.id}
             onClick={() => setActiveSidebarTab(item.id)}
-            className={`relative w-[60px] h-[56px] rounded-xl flex flex-col items-center justify-center gap-1 border transition cursor-pointer ${
+            className={`relative w-[48px] h-[48px] rounded-xl flex flex-col items-center justify-center gap-1 border transition cursor-pointer ${
               active
                 ? "bg-zinc-800/90 border-zinc-700 text-white shadow-sm"
                 : "bg-transparent border-transparent text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200 hover:border-zinc-800/80"
@@ -46,10 +46,10 @@ export function LeftRail() {
             title={item.label}
           >
             {active && (
-              <span className="absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full bg-cyan-400" />
+              <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-cyan-400" />
             )}
-            <Icon className={`w-4 h-4 ${active ? item.accent : ""}`} />
-            <span className="text-[10px] font-medium leading-none tracking-tight">
+            <Icon className={`w-3.5 h-3.5 ${active ? item.accent : ""}`} />
+            <span className="text-[9.5px] font-medium leading-none tracking-tight">
               {item.label}
             </span>
           </button>

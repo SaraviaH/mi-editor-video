@@ -154,6 +154,8 @@ interface EditorState {
   activeSidebarTab: SidebarTab;
   leftPanelOpen: boolean;
   rightPanelOpen: boolean;
+  bottomTab: "timeline" | "properties";
+  expandedPreview: boolean;
   hydrated: boolean;
   saveStatus: "idle" | "saving" | "saved" | "cloud-saved" | "error";
   lastSavedAt: number | null;
@@ -180,6 +182,8 @@ interface EditorState {
   ) => void;
   toggleLeftPanel: () => void;
   toggleRightPanel: () => void;
+  setBottomTab: (tab: "timeline" | "properties") => void;
+  toggleExpandedPreview: () => void;
   toggleTrackControl: (track: TrackKey, field: keyof TrackControlState) => void;
   setCurrentTime: (t: number) => void;
   setIsPlaying: (playing: boolean) => void;
@@ -325,7 +329,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   autoDucking: false,
   activeSidebarTab: "media",
   leftPanelOpen: true,
-  rightPanelOpen: true,
+  rightPanelOpen: false,
+  bottomTab: "timeline",
+  expandedPreview: false,
   hydrated: false,
   saveStatus: "idle",
   lastSavedAt: null,
@@ -361,7 +367,26 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     })),
 
   toggleLeftPanel: () => set((state) => ({ leftPanelOpen: !state.leftPanelOpen })),
-  toggleRightPanel: () => set((state) => ({ rightPanelOpen: !state.rightPanelOpen })),
+  toggleRightPanel: () =>
+    set((state) => {
+      const nextTab = state.bottomTab === "properties" ? "timeline" : "properties";
+      return {
+        bottomTab: nextTab,
+        rightPanelOpen: nextTab === "properties",
+        expandedPreview: false,
+      };
+    }),
+  setBottomTab: (bottomTab) =>
+    set({
+      bottomTab,
+      rightPanelOpen: bottomTab === "properties",
+      expandedPreview: false,
+    }),
+  toggleExpandedPreview: () =>
+    set((state) => ({
+      expandedPreview: !state.expandedPreview,
+      leftPanelOpen: !state.expandedPreview ? false : true,
+    })),
 
   hydrateFromIndexedDb: async () => {
     try {

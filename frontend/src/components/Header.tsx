@@ -133,7 +133,7 @@ export function Header({
     : null;
 
   return (
-    <header className="h-13 border-b border-zinc-800/90 bg-[#09090c] px-3 flex items-center justify-between gap-2.5 shrink-0 select-none">
+    <header className="h-11 border-b border-zinc-800/90 bg-[#09090c] px-3 flex items-center justify-between gap-2 shrink-0 select-none">
       {/* Izquierda: Volver a Mis Ediciones + Logo VIEA + Nombre + Guardar */}
       <div className="flex items-center gap-2 min-w-0">
         <button

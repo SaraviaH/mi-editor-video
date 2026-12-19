@@ -4,7 +4,6 @@ import { Header } from "./components/Header";
 import { LeftRail } from "./components/LeftRail";
 import { LeftPanel } from "./components/LeftPanel";
 import { VideoPreview } from "./components/VideoPreview";
-import { Inspector } from "./components/Inspector";
 import { Timeline } from "./components/Timeline";
 import { SettingsModal } from "./components/SettingsModal";
 import { RenderModal } from "./components/RenderModal";
@@ -265,7 +264,6 @@ export default function App() {
         <LeftRail />
         <LeftPanel onOpenSettings={openSettings} />
         <VideoPreview />
-        <Inspector />
       </main>
 
       <Timeline />

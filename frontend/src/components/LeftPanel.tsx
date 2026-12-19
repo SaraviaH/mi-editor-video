@@ -496,7 +496,7 @@ export function LeftPanel({ onOpenSettings }: { onOpenSettings: () => void }) {
   }
 
   return (
-    <aside className="w-72 border-r border-zinc-800/90 bg-[#0c0c0f] flex flex-col shrink-0 min-h-0">
+    <aside className="w-60 border-r border-zinc-800/90 bg-[#0c0c0f] flex flex-col shrink-0 min-h-0">
       {/* Cabecera del panel contextual */}
       <div className="h-10 px-3 border-b border-zinc-800/80 flex items-center justify-between shrink-0">
         <span className="text-[11px] font-bold uppercase tracking-widest text-zinc-300">

@@ -214,7 +214,7 @@ export function MediaBin({
       }}
       onDragLeave={() => setDragOverBin(false)}
       onDrop={handleDropFiles}
-      className={`w-72 border-r border-zinc-800/90 bg-[#0c0c0f] flex flex-col shrink-0 min-h-0 transition ${
+      className={`w-60 border-r border-zinc-800/90 bg-[#0c0c0f] flex flex-col shrink-0 min-h-0 transition ${
         dragOverBin ? "ring-2 ring-inset ring-cyan-400 bg-cyan-950/20" : ""
       }`}
     >
@@ -361,6 +361,7 @@ export function MediaBin({
             const uploadBadge = uploadStates[asset.id];
             const isAudio = asset.kind === "audio";
             const isImage = asset.kind === "image";
+            const thumbSrc = asset.thumbnailUrl || (isImage ? asset.previewUrl : null);
 
             return (
               <div
@@ -389,10 +390,10 @@ export function MediaBin({
                         AUDIO
                       </div>
                     </div>
-                  ) : asset.thumbnailUrl ? (
+                  ) : thumbSrc ? (
                     <>
                       <img
-                        src={asset.thumbnailUrl}
+                        src={thumbSrc}
                         alt={asset.name}
                         className="w-full h-full object-cover"
                         draggable={false}
