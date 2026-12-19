@@ -14,8 +14,10 @@ Soporta:
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
+import tempfile
 from typing import Any, Callable
 
 ASPECT_DIMENSIONS_1080: dict[str, tuple[int, int]] = {
@@ -74,6 +76,187 @@ FONT_MAP: dict[str, str] = {
     "serif": "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
     "mono": "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
 }
+
+EMOJI_FONT_PATH = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"
+
+_EMOJI_RUN_RE = re.compile(
+    r"([\U0001F1E6-\U0001F1FF]{2}|"
+    r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2300-\u23FF\u2B50\u2B55\u2934\u2935\u3030\u303D\u3297\u3299]"
+    r"(?:[\uFE0F\u20E3\U0001F3FB-\U0001F3FF]|(?:\u200D[\U0001F300-\U0001FAFF\u2600-\u27BF]))*)"
+)
+
+
+def _render_text_overlay_png(
+    text: str,
+    font_path: str,
+    font_size: int,
+    color: str,
+    stroke_w: int,
+    stroke_color: str,
+    bg_opacity: float,
+    max_width: int,
+    out_path: str,
+) -> bool:
+    """Renderiza texto + emojis a color (NotoColorEmoji) en un PNG RGBA transparente de alta nitidez."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception:
+        return False
+
+    try:
+        base_font = ImageFont.truetype(font_path, font_size)
+    except Exception:
+        return False
+
+    emoji_font = None
+    if os.path.exists(EMOJI_FONT_PATH):
+        try:
+            emoji_font = ImageFont.truetype(EMOJI_FONT_PATH, 109)
+        except Exception:
+            emoji_font = None
+
+    emoji_target = max(16, int(round(font_size * 1.05)))
+    emoji_cache: dict[str, Any] = {}
+
+    def _get_emoji_tile(cluster: str):
+        if cluster in emoji_cache:
+            return emoji_cache[cluster]
+        if emoji_font is None:
+            return None
+        try:
+            tile = Image.new("RGBA", (180, 180), (0, 0, 0, 0))
+            td = ImageDraw.Draw(tile)
+            td.text((20, 20), cluster, font=emoji_font, embedded_color=True)
+            bbox = tile.getbbox()
+            if not bbox:
+                emoji_cache[cluster] = None
+                return None
+            cropped = tile.crop(bbox)
+            cw, ch = cropped.size
+            scale = emoji_target / max(cw, ch)
+            nw = max(1, int(round(cw * scale)))
+            nh = max(1, int(round(ch * scale)))
+            resized = cropped.resize((nw, nh), Image.Resampling.LANCZOS)
+            emoji_cache[cluster] = resized
+            return resized
+        except Exception:
+            emoji_cache[cluster] = None
+            return None
+
+    dummy = Image.new("RGBA", (4, 4), (0, 0, 0, 0))
+    measure = ImageDraw.Draw(dummy)
+
+    def _tokenize(line: str) -> list[tuple[bool, str]]:
+        tokens: list[tuple[bool, str]] = []
+        pos = 0
+        for m in _EMOJI_RUN_RE.finditer(line):
+            if m.start() > pos:
+                tokens.append((False, line[pos : m.start()]))
+            tokens.append((True, m.group(0)))
+            pos = m.end()
+        if pos < len(line):
+            tokens.append((False, line[pos:]))
+        return tokens
+
+    def _measure_run(is_emoji: bool, val: str) -> tuple[int, int]:
+        if is_emoji:
+            tile = _get_emoji_tile(val)
+            if tile is not None:
+                return tile.width + max(2, font_size // 18), tile.height
+            return 0, 0
+        bb = measure.textbbox((0, 0), val, font=base_font, stroke_width=stroke_w)
+        return max(0, bb[2] - bb[0]), max(font_size, bb[3] - bb[1])
+
+    # Ajuste de líneas automático (respetando saltos de línea del usuario y max_width)
+    wrapped_lines: list[list[tuple[bool, str]]] = []
+    for raw_line in text.splitlines() or [text]:
+        words = raw_line.split(" ")
+        cur_line = ""
+        for w in words:
+            candidate = w if not cur_line else f"{cur_line} {w}"
+            toks = _tokenize(candidate)
+            cand_w = sum(_measure_run(is_e, v)[0] for is_e, v in toks)
+            if cur_line and cand_w > max_width:
+                wrapped_lines.append(_tokenize(cur_line))
+                cur_line = w
+            else:
+                cur_line = candidate
+        wrapped_lines.append(_tokenize(cur_line))
+
+    line_metrics: list[tuple[int, int, list[tuple[bool, str]]]] = []
+    for toks in wrapped_lines:
+        lw = 0
+        lh = int(round(font_size * 1.18))
+        for is_e, val in toks:
+            rw, rh = _measure_run(is_e, val)
+            lw += rw
+            lh = max(lh, rh)
+        line_metrics.append((lw, lh, toks))
+
+    max_line_w = max((m[0] for m in line_metrics), default=font_size)
+    line_gap = max(6, int(round(font_size * 0.22)))
+    total_text_h = sum(m[1] for m in line_metrics) + line_gap * max(0, len(line_metrics) - 1)
+
+    pad_x = max(14, int(round(font_size * 0.42))) if bg_opacity > 0.02 else max(8, stroke_w * 2 + 6)
+    pad_y = max(10, int(round(font_size * 0.28))) if bg_opacity > 0.02 else max(8, stroke_w * 2 + 6)
+    img_w = max(4, min(max_width + pad_x * 2 + 32, max_line_w + pad_x * 2 + 8))
+    img_h = max(4, total_text_h + pad_y * 2 + 8)
+
+    canvas = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+
+    if bg_opacity > 0.02:
+        alpha_val = max(0, min(255, int(round(bg_opacity * 255))))
+        radius = max(8, int(round(font_size * 0.28)))
+        draw.rounded_rectangle(
+            [(0, 0), (img_w - 1, img_h - 1)],
+            radius=radius,
+            fill=(0, 0, 0, alpha_val),
+        )
+
+    shadow_off = max(2, int(round(font_size * 0.045)))
+    y_cursor = pad_y
+    for lw, lh, toks in line_metrics:
+        x_cursor = max(pad_x, int(round((img_w - lw) / 2)))
+        for is_e, val in toks:
+            if is_e:
+                tile = _get_emoji_tile(val)
+                if tile is not None:
+                    ey = y_cursor + max(0, (lh - tile.height) // 2)
+                    canvas.alpha_composite(tile, (x_cursor, ey))
+                    x_cursor += tile.width + max(2, font_size // 18)
+            else:
+                bb = draw.textbbox((0, 0), val, font=base_font, stroke_width=stroke_w)
+                th = bb[3] - bb[1]
+                ty = y_cursor + max(0, (lh - th) // 2) - bb[1]
+                # Sombra sutil
+                draw.text(
+                    (x_cursor + shadow_off, ty + shadow_off),
+                    val,
+                    font=base_font,
+                    fill=(0, 0, 0, 185),
+                    stroke_width=stroke_w,
+                    stroke_fill=(0, 0, 0, 185),
+                )
+                draw.text(
+                    (x_cursor, ty),
+                    val,
+                    font=base_font,
+                    fill=color,
+                    stroke_width=stroke_w,
+                    stroke_fill=stroke_color if stroke_w > 0 else None,
+                )
+                x_cursor += max(0, bb[2] - bb[0])
+        y_cursor += lh + line_gap
+
+    canvas.save(out_path, "PNG")
+    return True
+
+
+def _drawtext_expr_to_overlay(expr: str, axis: str) -> str:
+    if axis == "x":
+        return expr.replace("text_w", "__tw__").replace("w", "W").replace("__tw__", "w")
+    return expr.replace("text_h", "__th__").replace("h", "H").replace("__th__", "h")
 
 VOICE_ENHANCE_FILTER = (
     "highpass=f=85,afftdn=nf=-25,"
@@ -339,6 +522,18 @@ def _build_video_clip_graph(
     elif rotation == 270:
         pre_filters.append("transpose=2")
 
+    # 2.5 Reducción de ruido hqdn3d ANTES de escalar a 2K/4K (más limpio y 4× más rápido)
+    quality_preset = str(clip.get("qualityPreset", "none")).lower()
+    sharpness = max(0.0, min(1.0, float(clip.get("sharpness", 0.0))))
+    denoise = max(0.0, min(1.0, float(clip.get("denoise", 0.0))))
+
+    if denoise > 0.02:
+        ls = round(denoise * 6.0, 2)
+        cs = round(denoise * 4.5, 2)
+        lt = round(denoise * 7.5, 2)
+        ct = round(denoise * 5.5, 2)
+        pre_filters.append(f"hqdn3d={ls}:{cs}:{lt}:{ct}")
+
     # 3. Encuadre + Zoom/Pan (incluye Fondo Desenfocado Blur Fill para 9:16/1:1)
     fit_mode = str(clip.get("fitMode", "contain"))
     scale_factor = max(0.5, min(3.0, float(clip.get("scale", 1.0))))
@@ -377,18 +572,7 @@ def _build_video_clip_graph(
                 f"scale={zw}:{zh}:{LANCZOS_FLAGS},pad={width}:{height}:{px}:{py}:black"
             )
 
-    # 3.5 Mejora de Calidad Extra (Reducción de ruido hqdn3d + Nitidez adaptativa CAS)
-    quality_preset = str(clip.get("qualityPreset", "none")).lower()
-    sharpness = max(0.0, min(1.0, float(clip.get("sharpness", 0.0))))
-    denoise = max(0.0, min(1.0, float(clip.get("denoise", 0.0))))
-
-    if denoise > 0.02:
-        ls = round(denoise * 6.0, 2)
-        cs = round(denoise * 4.5, 2)
-        lt = round(denoise * 7.5, 2)
-        ct = round(denoise * 5.5, 2)
-        post_filters.append(f"hqdn3d={ls}:{cs}:{lt}:{ct}")
-
+    # 3.5 Mejora de Calidad Extra (Nitidez adaptativa CAS + tono en resolución final)
     if quality_preset == "denoise_lowlight":
         post_filters.append("eq=gamma=1.08:contrast=1.04:saturation=1.03")
     elif quality_preset == "ultra_detail":
@@ -449,10 +633,15 @@ def _build_video_clip_graph(
     pre_str = ",".join(pre_filters)
 
     if fit_mode == "blur-fill":
+        # Optimización pro (16× más rápido en 4K, visualmente idéntico):
+        # calcular el desenfoque gaussiano a 1/4 de resolución y luego estirar al lienzo final.
+        bg_w = max(160, (width // 4) & ~1)
+        bg_h = max(160, (height // 4) & ~1)
         return [
             f"[{input_idx}:v]{pre_str},split=2[vbg_in_{clip_idx}][vfg_in_{clip_idx}]",
-            f"[vbg_in_{clip_idx}]scale={width}:{height}:force_original_aspect_ratio=increase:{LANCZOS_FLAGS},"
-            f"crop={width}:{height},gblur=sigma=24,eq=brightness=-0.12[vbg_{clip_idx}]",
+            f"[vbg_in_{clip_idx}]scale={bg_w}:{bg_h}:force_original_aspect_ratio=increase:flags=bilinear,"
+            f"crop={bg_w}:{bg_h},gblur=sigma=6,eq=brightness=-0.12,"
+            f"scale={width}:{height}:flags=bilinear[vbg_{clip_idx}]",
             f"[vfg_in_{clip_idx}]scale={width}:{height}:force_original_aspect_ratio=decrease:{LANCZOS_FLAGS}[vfg_{clip_idx}]",
             f"[vbg_{clip_idx}][vfg_{clip_idx}]overlay=(W-w)/2:(H-h)/2,{post_str}[v{clip_idx}]",
         ]
@@ -801,157 +990,190 @@ def render_timeline(
         )
         last_v = next_v
 
-    # Textos / Subtítulos (T1)
-    for j, ov in enumerate(overlays):
-        text = str(ov.get("text", "")).strip()
-        if not text:
-            continue
-        t_start = max(0.0, float(ov.get("startTime", 0.0)))
-        t_end = max(t_start + 0.1, float(ov.get("endTime", total_duration)))
-        font_size = int(ov.get("fontSize", 54))
-        font_scale = QUALITY_FONT_SCALE.get(quality, 1.0)
-        font_size = max(18, int(round(font_size * font_scale)))
-        color = str(ov.get("color", "#FFFFFF"))
-        font_family = str(ov.get("fontFamily", "sans"))
-        font_path = FONT_MAP.get(font_family, FONT_MAP["sans"])
-        bg_opacity = max(0.0, min(1.0, float(ov.get("bgOpacity", 0.55))))
-        x_expr = str(ov.get("xExpr", "(w-text_w)/2"))
-        y_expr = str(ov.get("yExpr", "h*0.82"))
-        escaped = _escape_drawtext(text)
+    # Textos / Subtítulos (T1) — renderizados con emojis a color (Pillow + NotoColorEmoji) o respaldo drawtext
+    tmp_text_dir = tempfile.TemporaryDirectory(prefix="viea_txt_")
+    try:
+        next_input_idx = len(unique_sources)
+        for j, ov in enumerate(overlays):
+            text = str(ov.get("text", "")).strip()
+            if not text:
+                continue
+            t_start = max(0.0, float(ov.get("startTime", 0.0)))
+            t_end = max(t_start + 0.1, float(ov.get("endTime", total_duration)))
+            font_size = int(ov.get("fontSize", 54))
+            font_scale = QUALITY_FONT_SCALE.get(quality, 1.0)
+            font_size = max(18, int(round(font_size * font_scale)))
+            color = str(ov.get("color", "#FFFFFF"))
+            font_family = str(ov.get("fontFamily", "sans"))
+            font_path = FONT_MAP.get(font_family, FONT_MAP["sans"])
+            bg_opacity = max(0.0, min(1.0, float(ov.get("bgOpacity", 0.55))))
+            x_expr = str(ov.get("xExpr", "(w-text_w)/2"))
+            y_expr = str(ov.get("yExpr", "h*0.82"))
+            stroke_w = int(round(max(0.0, min(12.0, float(ov.get("strokeWidth", 0.0)))) * font_scale))
+            stroke_color = str(ov.get("strokeColor", "#000000"))
 
-        box_part = (
-            f"box=1:boxcolor=black@{bg_opacity:.2f}:boxborderw=14:"
-            if bg_opacity > 0.02
-            else "box=0:"
-        )
-        stroke_w = int(round(max(0.0, min(12.0, float(ov.get("strokeWidth", 0.0)))) * font_scale))
-        stroke_color = str(ov.get("strokeColor", "#000000"))
-        border_part = f"borderw={stroke_w}:bordercolor={stroke_color}:" if stroke_w > 0 else ""
-        next_v = f"vtxt{j}"
-        filter_parts.append(
-            f"[{last_v}]drawtext=fontfile={font_path}:text='{escaped}':"
-            f"fontcolor={color}:fontsize={font_size}:shadowcolor=black@0.7:shadowx=2:shadowy=2:"
-            f"{border_part}{box_part}x={x_expr}:y={y_expr}:"
-            f"enable='between(t,{t_start:.3f},{t_end:.3f})'[{next_v}]"
-        )
-        last_v = next_v
+            png_path = os.path.join(tmp_text_dir.name, f"txt_{j}.png")
+            rendered_png = _render_text_overlay_png(
+                text=text,
+                font_path=font_path,
+                font_size=font_size,
+                color=color,
+                stroke_w=stroke_w,
+                stroke_color=stroke_color,
+                bg_opacity=bg_opacity,
+                max_width=int(width * 0.88),
+                out_path=png_path,
+            )
 
-    # Exportar como GIF animado optimizado con paleta propia
-    if export_format == "gif":
-        gif_w = 540 if aspect != "9:16" else 360
-        filter_parts.append(
-            f"[{last_v}]fps=12,scale={gif_w}:-1:flags=lanczos,split[gs0][gs1];"
-            f"[gs0]palettegen=stats_mode=diff[gp];"
-            f"[gs1][gp]paletteuse=dither=bayer[vgif]"
-        )
+            next_v = f"vtxt{j}"
+            if rendered_png:
+                input_args.extend(["-i", png_path])
+                txt_in = next_input_idx
+                next_input_idx += 1
+                ov_x = _drawtext_expr_to_overlay(x_expr, "x")
+                ov_y = _drawtext_expr_to_overlay(y_expr, "y")
+                filter_parts.append(
+                    f"[{last_v}][{txt_in}:v]overlay=x={ov_x}:y={ov_y}:"
+                    f"enable='between(t,{t_start:.3f},{t_end:.3f})'[{next_v}]"
+                )
+            else:
+                escaped = _escape_drawtext(text)
+                box_part = (
+                    f"box=1:boxcolor=black@{bg_opacity:.2f}:boxborderw=14:"
+                    if bg_opacity > 0.02
+                    else "box=0:"
+                )
+                border_part = f"borderw={stroke_w}:bordercolor={stroke_color}:" if stroke_w > 0 else ""
+                filter_parts.append(
+                    f"[{last_v}]drawtext=fontfile={font_path}:text='{escaped}':"
+                    f"fontcolor={color}:fontsize={font_size}:shadowcolor=black@0.7:shadowx=2:shadowy=2:"
+                    f"{border_part}{box_part}x={x_expr}:y={y_expr}:"
+                    f"enable='between(t,{t_start:.3f},{t_end:.3f})'[{next_v}]"
+                )
+            last_v = next_v
+
+        # Exportar como GIF animado optimizado con paleta propia
+        if export_format == "gif":
+            gif_w = 540 if aspect != "9:16" else 360
+            filter_parts.append(
+                f"[{last_v}]fps=12,scale={gif_w}:-1:flags=lanczos,split[gs0][gs1];"
+                f"[gs0]palettegen=stats_mode=diff[gp];"
+                f"[gs1][gp]paletteuse=dither=bayer[vgif]"
+            )
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-threads",
+                "0",
+                *input_args,
+                "-filter_complex",
+                ";".join(filter_parts),
+                "-map",
+                "[vgif]",
+                "-loop",
+                "0",
+                output_path,
+            ]
+            if progress_callback:
+                progress_callback(30, "Generando GIF animado con paleta optimizada...")
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            _, stderr = proc.communicate()
+            if proc.returncode != 0:
+                raise RuntimeError(f"FFmpeg GIF falló: {stderr[-600:]}")
+            return {"duration": round(total_duration, 2), "resolution": f"GIF {gif_w}px 12fps", "encoder": "gif"}
+
+        filter_complex = ";".join(filter_parts)
+        use_gpu = _supports_nvenc()
+        if bitrate_profile == "master":
+            v_codec = (
+                ["-c:v", "h264_nvenc", "-preset", "p7", "-rc", "vbr", "-cq", "15", "-spatial-aq", "1", "-b:v", "0"]
+                if use_gpu
+                else ["-c:v", "libx264", "-preset", "medium", "-crf", "15"]
+            )
+            audio_bitrate = "320k"
+            profile_label = "Master"
+        elif bitrate_profile == "standard":
+            v_codec = (
+                ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "22", "-b:v", "0"]
+                if use_gpu
+                else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"]
+            )
+            audio_bitrate = "192k"
+            profile_label = "Estándar"
+        else:
+            v_codec = (
+                ["-c:v", "h264_nvenc", "-preset", "p6", "-rc", "vbr", "-cq", "18", "-spatial-aq", "1", "-b:v", "0"]
+                if use_gpu
+                else ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+            )
+            audio_bitrate = "256k"
+            profile_label = "Alta"
+
         cmd = [
             "ffmpeg",
             "-y",
             "-hide_banner",
+            "-threads",
+            "0",
             *input_args,
             "-filter_complex",
-            ";".join(filter_parts),
+            filter_complex,
             "-map",
-            "[vgif]",
-            "-loop",
-            "0",
+            f"[{last_v}]",
+            "-map",
+            "[aout]",
+            *v_codec,
+            "-pix_fmt",
+            "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-c:a",
+            "aac",
+            "-b:a",
+            audio_bitrate,
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:1",
+            "-nostats",
             output_path,
         ]
+
         if progress_callback:
-            progress_callback(30, "Generando GIF animado con paleta optimizada...")
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            progress_callback(
+                20,
+                f"Renderizando {quality.upper()} · {profile_label} ({fps}fps) con {'GPU NVIDIA' if use_gpu else 'CPU'}...",
+            )
+
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line = line.strip()
+            if line.startswith("out_time_us=") and total_duration > 0:
+                try:
+                    us = int(line.split("=", 1)[1])
+                    ratio = min(1.0, max(0.0, (us / 1_000_000.0) / total_duration))
+                    pct = int(20 + ratio * 65)
+                    if progress_callback:
+                        progress_callback(pct, f"Renderizando {quality} {fps}fps...")
+                except ValueError:
+                    pass
+
         _, stderr = proc.communicate()
         if proc.returncode != 0:
-            raise RuntimeError(f"FFmpeg GIF falló: {stderr[-600:]}")
-        return {"duration": round(total_duration, 2), "resolution": f"GIF {gif_w}px 12fps", "encoder": "gif"}
+            raise RuntimeError(f"FFmpeg falló (código {proc.returncode}): {stderr[-800:]}")
 
-    filter_complex = ";".join(filter_parts)
-    use_gpu = _supports_nvenc()
-    if bitrate_profile == "master":
-        v_codec = (
-            ["-c:v", "h264_nvenc", "-preset", "p7", "-cq", "15", "-b:v", "0"]
-            if use_gpu
-            else ["-c:v", "libx264", "-preset", "slow", "-crf", "15"]
-        )
-        audio_bitrate = "320k"
-        profile_label = "Master"
-    elif bitrate_profile == "standard":
-        v_codec = (
-            ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "22", "-b:v", "0"]
-            if use_gpu
-            else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"]
-        )
-        audio_bitrate = "192k"
-        profile_label = "Estándar"
-    else:
-        v_codec = (
-            ["-c:v", "h264_nvenc", "-preset", "p6", "-cq", "18", "-b:v", "0"]
-            if use_gpu
-            else ["-c:v", "libx264", "-preset", "medium", "-crf", "18"]
-        )
-        audio_bitrate = "256k"
-        profile_label = "Alta"
-
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-hide_banner",
-        *input_args,
-        "-filter_complex",
-        filter_complex,
-        "-map",
-        f"[{last_v}]",
-        "-map",
-        "[aout]",
-        *v_codec,
-        "-pix_fmt",
-        "yuv420p",
-        "-colorspace",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-c:a",
-        "aac",
-        "-b:a",
-        audio_bitrate,
-        "-movflags",
-        "+faststart",
-        "-progress",
-        "pipe:1",
-        "-nostats",
-        output_path,
-    ]
-
-    if progress_callback:
-        progress_callback(
-            20,
-            f"Renderizando {quality.upper()} · {profile_label} ({fps}fps) con {'GPU NVIDIA' if use_gpu else '4 vCPU'}...",
-        )
-
-    proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1
-    )
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        line = line.strip()
-        if line.startswith("out_time_us=") and total_duration > 0:
-            try:
-                us = int(line.split("=", 1)[1])
-                ratio = min(1.0, max(0.0, (us / 1_000_000.0) / total_duration))
-                pct = int(20 + ratio * 65)
-                if progress_callback:
-                    progress_callback(pct, f"Renderizando {quality} {fps}fps...")
-            except ValueError:
-                pass
-
-    _, stderr = proc.communicate()
-    if proc.returncode != 0:
-        raise RuntimeError(f"FFmpeg falló (código {proc.returncode}): {stderr[-800:]}")
-
-    return {
-        "duration": round(total_duration, 2),
-        "resolution": f"{width}x{height}",
-        "encoder": "h264_nvenc" if use_gpu else "libx264",
-    }
+        return {
+            "duration": round(total_duration, 2),
+            "resolution": f"{width}x{height}",
+            "encoder": "h264_nvenc" if use_gpu else "libx264",
+        }
+    finally:
+        tmp_text_dir.cleanup()

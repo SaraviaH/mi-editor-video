@@ -20,6 +20,7 @@ import modal
 APP_NAME = "mi-editor-video"
 SECRET_NAME = "mi-editor-secrets"
 WORKER_GPU = os.environ.get("MODAL_GPU") or None
+RENDER_GPU = os.environ.get("MODAL_RENDER_GPU", "L4") or "L4"
 
 app = modal.App(APP_NAME)
 proxy_volume = modal.Volume.from_name("mi-editor-proxies", create_if_missing=True)
@@ -41,11 +42,17 @@ cpu_image = (
 
 worker_image = (
     modal.Image.debian_slim(python_version="3.11")
-    .apt_install("ffmpeg", "fonts-dejavu-core")
+    .apt_install(
+        "ffmpeg",
+        "fonts-dejavu-core",
+        "fonts-noto-color-emoji",
+        "libfreetype6",
+    )
     .pip_install(
         "google-api-python-client>=2.150.0",
         "google-auth>=2.35.0",
         "faster-whisper>=1.1.0",
+        "pillow>=10.4.0",
     )
     .add_local_python_source("drive_client", "ffmpeg_engine")
 )
@@ -119,9 +126,9 @@ def generate_proxy_task(job_id: str, source_file_id: str, source_name: str) -> N
 
 @app.function(
     image=worker_image,
-    gpu=WORKER_GPU,
-    cpu=4.0,
-    memory=8192,
+    gpu=RENDER_GPU,
+    cpu=8.0,
+    memory=16384,
     timeout=1800,
     secrets=[app_secret],
     volumes={"/cache": proxy_volume},
@@ -145,18 +152,42 @@ def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
             {c["sourceId"] for c in [*clips, *overlay_videos, *audio_clips, *image_overlays]}
         )
 
+        # Recargar caché persistente de originales para evitar re-descargas desde Drive
+        try:
+            proxy_volume.reload()
+        except Exception:
+            pass
+        originals_cache = Path("/cache/originals")
+        originals_cache.mkdir(parents=True, exist_ok=True)
+        downloaded_any = False
+
         with tempfile.TemporaryDirectory() as tmp:
             source_paths: dict[str, str] = {}
             for i, sid in enumerate(unique_ids):
                 pct = 5 + int((i / max(1, len(unique_ids))) * 15)
+                cached_orig = originals_cache / f"{sid}.bin"
+                if cached_orig.exists() and cached_orig.stat().st_size > 0:
+                    source_paths[sid] = str(cached_orig)
+                    continue
                 _update_job(
                     job_id,
                     progress=pct,
                     message=f"Cargando archivo {i + 1}/{len(unique_ids)}...",
                 )
-                dest = os.path.join(tmp, f"media_{i}.bin")
-                drive.download_file(sid, dest)
-                source_paths[sid] = dest
+                part_dest = os.path.join(tmp, f"media_{i}.bin")
+                drive.download_file(sid, part_dest)
+                try:
+                    shutil.copy2(part_dest, cached_orig)
+                    source_paths[sid] = str(cached_orig)
+                    downloaded_any = True
+                except Exception:
+                    source_paths[sid] = part_dest
+
+            if downloaded_any:
+                try:
+                    proxy_volume.commit()
+                except Exception:
+                    pass
 
             project_name = str(timeline.get("projectName", "video_editado")).strip() or "video_editado"
             safe_name = "".join(c if c.isalnum() or c in "-_ " else "_" for c in project_name).strip()
@@ -409,7 +440,7 @@ def web_api():
 
     from drive_client import DriveClient
 
-    api = FastAPI(title="Mi Editor de Video API", version="3.1.1")
+    api = FastAPI(title="Mi Editor de Video API", version="3.2.0")
     api.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -431,7 +462,7 @@ def web_api():
 
     @api.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"ok": True, "service": APP_NAME, "version": "3.1.1"}
+        return {"ok": True, "service": APP_NAME, "version": "3.2.0", "renderGpu": RENDER_GPU}
 
     @api.get("/api/drive/files", dependencies=[Depends(verify_secret)])
     def list_drive_files() -> dict[str, Any]:
