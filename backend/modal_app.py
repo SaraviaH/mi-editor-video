@@ -197,12 +197,38 @@ def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
                 overwrite=False,
             )
 
-            # Guardar copia inmediata en caché rápida (/cache/renders) para reproducir y descargar al instante
+            # Guardar copia inmediata en caché rápida (/cache/renders) + miniatura JPEG para carga instantánea
             try:
+                import subprocess
+
                 renders_dir = Path("/cache/renders")
                 renders_dir.mkdir(parents=True, exist_ok=True)
                 cached_file = renders_dir / f"{uploaded['id']}.{ext}"
                 shutil.copy2(local_output, cached_file)
+                if export_format == "mp4":
+                    thumb_file = renders_dir / f"{uploaded['id']}.jpg"
+                    subprocess.run(
+                        [
+                            "ffmpeg",
+                            "-y",
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-ss",
+                            "0.5",
+                            "-i",
+                            local_output,
+                            "-vframes",
+                            "1",
+                            "-vf",
+                            "scale=420:-2",
+                            "-q:v",
+                            "4",
+                            str(thumb_file),
+                        ],
+                        check=False,
+                        timeout=20,
+                    )
                 meta_file = renders_dir / f"{uploaded['id']}.meta.json"
                 meta_file.write_text(
                     json.dumps(
@@ -212,6 +238,8 @@ def render_timeline_task(job_id: str, timeline: dict[str, Any]) -> None:
                             "mimeType": mime,
                             "ext": ext,
                             "size": file_size,
+                            "duration": result_meta.get("duration") if isinstance(result_meta, dict) else None,
+                            "resolution": result_meta.get("resolution") if isinstance(result_meta, dict) else None,
                         },
                         ensure_ascii=False,
                     ),
@@ -381,7 +409,7 @@ def web_api():
 
     from drive_client import DriveClient
 
-    api = FastAPI(title="Mi Editor de Video API", version="3.1.0")
+    api = FastAPI(title="Mi Editor de Video API", version="3.1.1")
     api.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -403,7 +431,7 @@ def web_api():
 
     @api.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"ok": True, "service": APP_NAME, "version": "3.1.0"}
+        return {"ok": True, "service": APP_NAME, "version": "3.1.1"}
 
     @api.get("/api/drive/files", dependencies=[Depends(verify_secret)])
     def list_drive_files() -> dict[str, Any]:
@@ -658,8 +686,58 @@ def web_api():
 
     @api.get("/api/renders", dependencies=[Depends(verify_secret)])
     def list_renders() -> dict[str, Any]:
+        import json
+
         drive = DriveClient()
-        return {"renders": drive.list_renders()}
+        renders = drive.list_renders()
+        renders_dir = Path("/cache/renders")
+        for r in renders:
+            meta_p = renders_dir / f"{r['id']}.meta.json"
+            if meta_p.exists():
+                try:
+                    cached = json.loads(meta_p.read_text(encoding="utf-8"))
+                    if not r.get("duration") and cached.get("duration"):
+                        r["duration"] = cached["duration"]
+                    if cached.get("resolution"):
+                        r["resolution"] = cached["resolution"]
+                except Exception:
+                    pass
+        return {"renders": renders}
+
+    @api.get("/api/renders/{file_id}/thumb", dependencies=[Depends(verify_secret)])
+    def get_render_thumb(file_id: str):
+        from fastapi.responses import Response
+
+        renders_dir = Path("/cache/renders")
+        renders_dir.mkdir(parents=True, exist_ok=True)
+        thumb_path = renders_dir / f"{file_id}.jpg"
+
+        if not thumb_path.exists():
+            proxy_volume.reload()
+
+        if thumb_path.exists():
+            return Response(
+                content=thumb_path.read_bytes(),
+                media_type="image/jpeg",
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
+
+        # Obtener miniatura generada por Drive (instantáneo incluso para videos 4K de 900 MB)
+        drive = DriveClient()
+        data = drive.fetch_thumbnail_bytes(file_id)
+        if data:
+            try:
+                thumb_path.write_bytes(data)
+                proxy_volume.commit()
+            except Exception:
+                pass
+            return Response(
+                content=data,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
+
+        raise HTTPException(status_code=404, detail="Miniatura no disponible.")
 
     @api.get("/api/renders/{file_id}/stream", dependencies=[Depends(verify_secret)])
     def stream_render(

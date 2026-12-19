@@ -96,7 +96,7 @@ class DriveClient:
                 q=query,
                 spaces="drive",
                 orderBy="modifiedTime desc",
-                fields="files(id, name, mimeType, size, modifiedTime, webViewLink, description)",
+                fields="files(id, name, mimeType, size, modifiedTime, webViewLink, description, thumbnailLink, videoMediaMetadata)",
                 pageSize=100,
             )
             .execute()
@@ -238,6 +238,9 @@ class DriveClient:
             mime = str(f.get("mimeType") or "")
             if mime == "application/vnd.google-apps.folder":
                 continue
+            vmeta = f.get("videoMediaMetadata") or {}
+            dur_ms = vmeta.get("durationMillis")
+            duration_sec = round(int(dur_ms) / 1000.0, 1) if dur_ms else None
             renders.append(
                 {
                     "id": f["id"],
@@ -245,9 +248,40 @@ class DriveClient:
                     "mimeType": mime or "video/mp4",
                     "size": int(f.get("size") or 0),
                     "modifiedTime": f.get("modifiedTime"),
+                    "duration": duration_sec,
+                    "width": int(vmeta["width"]) if vmeta.get("width") else None,
+                    "height": int(vmeta["height"]) if vmeta.get("height") else None,
+                    "hasThumbnail": bool(f.get("thumbnailLink")) or mime.startswith("video/") or mime.startswith("image/"),
                 }
             )
         return renders
+
+    def fetch_thumbnail_bytes(self, file_id: str) -> bytes | None:
+        import urllib.request
+
+        meta = (
+            self.service.files()
+            .get(fileId=file_id, fields="thumbnailLink")
+            .execute()
+        )
+        link = meta.get("thumbnailLink")
+        if not link:
+            return None
+        # Pedir versión un poco más nítida (s480) si el enlace soporta tamaño =s220
+        hi_link = link.replace("=s220", "=s480")
+        req = urllib.request.Request(hi_link)
+        token = getattr(self.service._http.credentials, "token", None)
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                return resp.read()
+        except Exception:
+            try:
+                with urllib.request.urlopen(link, timeout=12) as resp:
+                    return resp.read()
+            except Exception:
+                return None
 
     def get_file_meta(self, file_id: str) -> dict[str, Any]:
         meta = (

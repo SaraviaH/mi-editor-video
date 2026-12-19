@@ -79,6 +79,17 @@ export function buildRenderStreamUrl(
   return `${base}/api/renders/${encodeURIComponent(fileId)}/stream${qs ? `?${qs}` : ""}`;
 }
 
+export function buildRenderThumbUrl(
+  settings: ConnectionSettings,
+  fileId: string
+): string {
+  const base = settings.apiUrl.replace(/\/+$/, "");
+  const params = new URLSearchParams();
+  if (settings.appSecret) params.set("token", settings.appSecret);
+  const qs = params.toString();
+  return `${base}/api/renders/${encodeURIComponent(fileId)}/thumb${qs ? `?${qs}` : ""}`;
+}
+
 export async function fetchRenderedFiles(
   settings: ConnectionSettings
 ): Promise<RenderedFileItem[]> {

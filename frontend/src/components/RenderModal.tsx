@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Download,
@@ -14,36 +14,232 @@ import {
   requestCloudRender,
 } from "../services/api";
 import {
+  AspectRatio,
   CloudJobStatus,
   ExportBitrateProfile,
   ExportQuality,
 } from "../types/editor";
 
-function PhoneContourLoader({ progress }: { progress: number }) {
+interface MazeData {
+  cols: number;
+  rows: number;
+  cellSize: number;
+  pad: number;
+  viewW: number;
+  viewH: number;
+  wallsPath: string;
+  solutionPath: string;
+  points: Array<{ x: number; y: number }>;
+  borderPath: string;
+}
+
+/**
+ * Genera un laberinto perfecto aleatorio adaptado al formato del video (16:9, 9:16 o 1:1)
+ * y calcula el diámetro (camino más largo y sinuoso) para resolverlo de 0% a 100%.
+ */
+function generateRandomMaze(aspectRatio: AspectRatio): MazeData {
+  const cols = aspectRatio === "16:9" ? 15 : aspectRatio === "9:16" ? 9 : 11;
+  const rows = aspectRatio === "16:9" ? 9 : aspectRatio === "9:16" ? 15 : 11;
+  const cellSize = 22;
+  const pad = 14;
+  const gridW = cols * cellSize;
+  const gridH = rows * cellSize;
+  const viewW = gridW + pad * 2;
+  const viewH = gridH + pad * 2;
+
+  const total = cols * rows;
+  const visited = new Uint8Array(total);
+  const adj: number[][] = Array.from({ length: total }, () => []);
+
+  // Randomized DFS (Recursive Backtracker)
+  const stack: number[] = [Math.floor(Math.random() * total)];
+  visited[stack[0]] = 1;
+
+  const dirs = [
+    [0, -1],
+    [1, 0],
+    [0, 1],
+    [-1, 0],
+  ];
+
+  while (stack.length > 0) {
+    const cur = stack[stack.length - 1];
+    const cx = cur % cols;
+    const cy = Math.floor(cur / cols);
+    const neighbors: number[] = [];
+
+    for (const [dx, dy] of dirs) {
+      const nx = cx + dx;
+      const ny = cy + dy;
+      if (nx >= 0 && nx < cols && ny >= 0 && ny < rows) {
+        const ni = ny * cols + nx;
+        if (!visited[ni]) neighbors.push(ni);
+      }
+    }
+
+    if (neighbors.length > 0) {
+      const pick = neighbors[Math.floor(Math.random() * neighbors.length)];
+      visited[pick] = 1;
+      adj[cur].push(pick);
+      adj[pick].push(cur);
+      stack.push(pick);
+    } else {
+      stack.pop();
+    }
+  }
+
+  // BFS doble para obtener el camino más largo posible dentro del laberinto (diámetro)
+  const bfsFarthest = (startIdx: number) => {
+    const dist = new Int32Array(total).fill(-1);
+    const parent = new Int32Array(total).fill(-1);
+    const q: number[] = [startIdx];
+    dist[startIdx] = 0;
+    let far = startIdx;
+    for (let head = 0; head < q.length; head++) {
+      const u = q[head];
+      if (dist[u] > dist[far]) far = u;
+      for (const v of adj[u]) {
+        if (dist[v] === -1) {
+          dist[v] = dist[u] + 1;
+          parent[v] = u;
+          q.push(v);
+        }
+      }
+    }
+    return { far, parent };
+  };
+
+  const pass1 = bfsFarthest(0);
+  const pass2 = bfsFarthest(pass1.far);
+  const pathCells: number[] = [];
+  let node = pass2.far;
+  while (node !== -1) {
+    pathCells.push(node);
+    node = pass2.parent[node];
+  }
+  pathCells.reverse();
+
+  // Construir segmentos SVG solo de las paredes internas cerradas
+  const linked = new Set<string>();
+  for (let u = 0; u < total; u++) {
+    for (const v of adj[u]) {
+      const a = Math.min(u, v);
+      const b = Math.max(u, v);
+      linked.add(`${a}-${b}`);
+    }
+  }
+
+  const wallSegs: string[] = [];
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      const idx = y * cols + x;
+      const x0 = pad + x * cellSize;
+      const y0 = pad + y * cellSize;
+      if (x + 1 < cols && !linked.has(`${idx}-${idx + 1}`)) {
+        wallSegs.push(`M ${x0 + cellSize} ${y0} L ${x0 + cellSize} ${y0 + cellSize}`);
+      }
+      if (y + 1 < rows && !linked.has(`${idx}-${idx + cols}`)) {
+        wallSegs.push(`M ${x0} ${y0 + cellSize} L ${x0 + cellSize} ${y0 + cellSize}`);
+      }
+    }
+  }
+
+  const points = pathCells.map((cell) => {
+    const cx = cell % cols;
+    const cy = Math.floor(cell / cols);
+    return {
+      x: pad + cx * cellSize + cellSize / 2,
+      y: pad + cy * cellSize + cellSize / 2,
+    };
+  });
+
+  const solutionPath = points
+    .map((pt, i) => `${i === 0 ? "M" : "L"} ${pt.x} ${pt.y}`)
+    .join(" ");
+
+  // Contorno rectangular exterior adaptado al formato del video (empezando en el centro superior)
+  const r = 14;
+  const bx0 = pad - 4;
+  const by0 = pad - 4;
+  const bx1 = pad + gridW + 4;
+  const by1 = pad + gridH + 4;
+  const mx = (bx0 + bx1) / 2;
+  const borderPath = `M ${mx} ${by0} L ${bx1 - r} ${by0} A ${r} ${r} 0 0 1 ${bx1} ${by0 + r} L ${bx1} ${by1 - r} A ${r} ${r} 0 0 1 ${bx1 - r} ${by1} L ${bx0 + r} ${by1} A ${r} ${r} 0 0 1 ${bx0} ${by1 - r} L ${bx0} ${by0 + r} A ${r} ${r} 0 0 1 ${bx0 + r} ${by0} Z`;
+
+  return {
+    cols,
+    rows,
+    cellSize,
+    pad,
+    viewW,
+    viewH,
+    wallsPath: wallSegs.join(" "),
+    solutionPath,
+    points,
+    borderPath,
+  };
+}
+
+function getPointAtProgress(
+  points: Array<{ x: number; y: number }>,
+  pct: number
+): { x: number; y: number } {
+  if (points.length === 0) return { x: 0, y: 0 };
+  if (points.length === 1 || pct <= 0) return points[0];
+  if (pct >= 100) return points[points.length - 1];
+  const exact = (pct / 100) * (points.length - 1);
+  const idx = Math.floor(exact);
+  const frac = exact - idx;
+  const a = points[idx];
+  const b = points[Math.min(points.length - 1, idx + 1)];
+  return {
+    x: a.x + (b.x - a.x) * frac,
+    y: a.y + (b.y - a.y) * frac,
+  };
+}
+
+function MazeContourLoader({
+  progress,
+  aspectRatio,
+  seed,
+}: {
+  progress: number;
+  aspectRatio: AspectRatio;
+  seed: number;
+}) {
   const pct = Math.max(0, Math.min(100, Math.round(progress)));
-  const phonePath =
-    "M 90 12 L 138 12 A 30 30 0 0 1 168 42 L 168 298 A 30 30 0 0 1 138 328 L 42 328 A 30 30 0 0 1 12 298 L 12 42 A 30 30 0 0 1 42 12 Z";
+  const maze = useMemo(() => generateRandomMaze(aspectRatio), [aspectRatio, seed]);
+  const tip = useMemo(() => getPointAtProgress(maze.points, pct), [maze.points, pct]);
+  const startPt = maze.points[0];
+  const endPt = maze.points[maze.points.length - 1];
+
+  const boxSizeClass =
+    aspectRatio === "16:9"
+      ? "w-[356px] max-w-[82vw]"
+      : aspectRatio === "9:16"
+        ? "w-[228px] max-w-[72vw]"
+        : "w-[280px] max-w-[78vw]";
 
   return (
-    <div className="relative flex flex-col items-center justify-center py-6 select-none">
-      <div className="relative w-[180px] h-[340px]">
+    <div className="relative flex flex-col items-center justify-center py-3 select-none">
+      <div className={`relative ${boxSizeClass}`}>
         <svg
-          viewBox="0 0 180 340"
-          className="w-full h-full overflow-visible"
+          viewBox={`0 0 ${maze.viewW} ${maze.viewH}`}
+          className="w-full h-auto overflow-visible"
           aria-label={`Progreso ${pct}%`}
         >
           <defs>
-            <linearGradient id="vieaPhoneGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+            <linearGradient id="vieaMazeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
               <stop offset="0%" stopColor="#22d3ee" />
-              <stop offset="50%" stopColor="#38bdf8" />
+              <stop offset="52%" stopColor="#38bdf8" />
               <stop offset="100%" stopColor="#818cf8" />
             </linearGradient>
-            <radialGradient id="vieaScreenGlow" cx="50%" cy="48%" r="55%">
-              <stop offset="0%" stopColor="rgba(34,211,238,0.20)" />
-              <stop offset="100%" stopColor="rgba(9,9,13,0)" />
+            <radialGradient id="vieaMazeAmbient" cx="50%" cy="50%" r="60%">
+              <stop offset="0%" stopColor="rgba(34,211,238,0.16)" />
+              <stop offset="100%" stopColor="rgba(9,9,14,0.96)" />
             </radialGradient>
-            <filter id="vieaNeonGlow" x="-25%" y="-25%" width="150%" height="150%">
-              <feGaussianBlur stdDeviation="3.5" result="blur" />
+            <filter id="vieaMazeGlow" x="-30%" y="-30%" width="160%" height="160%">
+              <feGaussianBlur stdDeviation="3.2" result="blur" />
               <feMerge>
                 <feMergeNode in="blur" />
                 <feMergeNode in="SourceGraphic" />
@@ -51,69 +247,133 @@ function PhoneContourLoader({ progress }: { progress: number }) {
             </filter>
           </defs>
 
-          {/* Cuerpo del teléfono */}
+          {/* Fondo rectangular del formato del video */}
           <rect
-            x="14"
-            y="14"
-            width="152"
-            height="312"
-            rx="28"
-            ry="28"
-            fill="#09090e"
-          />
-          <rect
-            x="18"
-            y="18"
-            width="144"
-            height="304"
-            rx="24"
-            ry="24"
-            fill="url(#vieaScreenGlow)"
+            x={maze.pad - 4}
+            y={maze.pad - 4}
+            width={maze.cols * maze.cellSize + 8}
+            height={maze.rows * maze.cellSize + 8}
+            rx={14}
+            fill="url(#vieaMazeAmbient)"
           />
 
-          {/* Botones laterales sutiles */}
-          <rect x="8.5" y="76" width="2.5" height="22" rx="1.2" fill="#27272a" />
-          <rect x="8.5" y="108" width="2.5" height="36" rx="1.2" fill="#27272a" />
-          <rect x="169" y="96" width="2.5" height="44" rx="1.2" fill="#27272a" />
-
-          {/* Contorno base del teléfono */}
+          {/* Paredes internas del laberinto aleatorio */}
           <path
-            d={phonePath}
+            d={maze.wallsPath}
             fill="none"
-            stroke="rgba(255,255,255,0.14)"
-            strokeWidth="4.5"
+            stroke="rgba(148,163,184,0.22)"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+          />
+
+          {/* Marco rectangular exterior base */}
+          <path
+            d={maze.borderPath}
+            fill="none"
+            stroke="rgba(255,255,255,0.12)"
+            strokeWidth="2.5"
             pathLength={100}
           />
 
-          {/* Contorno animado de progreso que recorre el perímetro del 0% al 100% */}
+          {/* Contorno luminoso exterior sincronizado con el avance */}
           <path
-            d={phonePath}
+            d={maze.borderPath}
             fill="none"
-            stroke="url(#vieaPhoneGrad)"
-            strokeWidth="5"
+            stroke="url(#vieaMazeGrad)"
+            strokeWidth="3"
             strokeLinecap="round"
             pathLength={100}
             strokeDasharray="100"
             strokeDashoffset={100 - pct}
-            filter="url(#vieaNeonGlow)"
+            filter="url(#vieaMazeGlow)"
             style={{
-              transition: "stroke-dashoffset 450ms cubic-bezier(0.22, 1, 0.36, 1)",
+              transition: "stroke-dashoffset 480ms cubic-bezier(0.22, 1, 0.36, 1)",
             }}
           />
 
-          {/* Isla superior */}
-          <rect x="66" y="26" width="48" height="11" rx="5.5" fill="#18181f" />
-          <circle cx="104" cy="31.5" r="2.2" fill="#272733" />
+          {/* Halo suave del recorrido resuelto */}
+          <path
+            d={maze.solutionPath}
+            fill="none"
+            stroke="rgba(34,211,238,0.32)"
+            strokeWidth="7"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            pathLength={100}
+            strokeDasharray="100"
+            strokeDashoffset={100 - pct}
+            style={{
+              transition: "stroke-dashoffset 480ms cubic-bezier(0.22, 1, 0.36, 1)",
+            }}
+          />
 
-          {/* Barra inferior */}
-          <rect x="64" y="311" width="52" height="4" rx="2" fill="rgba(255,255,255,0.22)" />
+          {/* Trazo neón principal que resuelve el laberinto de 0% a 100% */}
+          <path
+            d={maze.solutionPath}
+            fill="none"
+            stroke="url(#vieaMazeGrad)"
+            strokeWidth="3.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            pathLength={100}
+            strokeDasharray="100"
+            strokeDashoffset={100 - pct}
+            filter="url(#vieaMazeGlow)"
+            style={{
+              transition: "stroke-dashoffset 480ms cubic-bezier(0.22, 1, 0.36, 1)",
+            }}
+          />
+
+          {/* Nodo inicio */}
+          {startPt && (
+            <circle
+              cx={startPt.x}
+              cy={startPt.y}
+              r="3.2"
+              fill="#22d3ee"
+              opacity="0.9"
+            />
+          )}
+
+          {/* Nodo meta */}
+          {endPt && (
+            <circle
+              cx={endPt.x}
+              cy={endPt.y}
+              r={pct >= 100 ? "4.5" : "3.2"}
+              fill={pct >= 100 ? "#34d399" : "rgba(129,140,248,0.55)"}
+              stroke="#e0f2fe"
+              strokeWidth="1"
+            />
+          )}
+
+          {/* Chispa luminosa en la punta activa del laberinto */}
+          <circle
+            cx={tip.x}
+            cy={tip.y}
+            r="6.5"
+            fill="rgba(34,211,238,0.38)"
+            className="animate-pulse"
+          />
+          <circle
+            cx={tip.x}
+            cy={tip.y}
+            r="3.2"
+            fill="#ffffff"
+            filter="url(#vieaMazeGlow)"
+          />
         </svg>
 
-        {/* Porcentaje limpio en el centro de la pantalla */}
-        <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-          <span className="font-mono text-4xl font-black tracking-tight text-white tabular-nums drop-shadow-[0_0_16px_rgba(34,211,238,0.45)]">
-            {pct}%
-          </span>
+        {/* Porcentaje grande minimalista integrado al centro */}
+        <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+          <div className="px-4 py-1.5 rounded-2xl bg-zinc-950/75 backdrop-blur-md border border-cyan-400/25 shadow-[0_0_28px_rgba(0,0,0,0.85)] flex flex-col items-center">
+            <span className="font-mono text-3xl sm:text-4xl font-black tracking-tight text-white tabular-nums drop-shadow-[0_0_16px_rgba(34,211,238,0.55)] leading-none">
+              {pct}%
+            </span>
+            <span className="mt-1 text-[9px] font-mono tracking-widest uppercase text-cyan-300/80">
+              {aspectRatio}
+            </span>
+          </div>
         </div>
       </div>
     </div>
@@ -132,11 +392,13 @@ export function RenderModal({
     overlayVideos,
     audioClips,
     imageOverlays,
+    aspectRatio,
     connection,
     exportProjectPayload,
   } = useEditorStore();
 
   const [job, setJob] = useState<CloudJobStatus | null>(null);
+  const [mazeSeed, setMazeSeed] = useState<number>(() => Math.random());
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [exportFormat, setExportFormat] = useState<"mp4" | "mp3" | "gif">("mp4");
@@ -176,6 +438,7 @@ export function RenderModal({
     }
     setStarting(true);
     setError(null);
+    setMazeSeed(Math.random());
     try {
       const payload = exportProjectPayload({
         exportFormat,
@@ -226,20 +489,28 @@ export function RenderModal({
         ? "gif"
         : exportFormat);
 
-  // VENTANA INDEPENDIENTE DE CARGA (estilo CapCut: teléfono con borde animado, sin textos largos)
+  // VENTANA DE CARGA CON LABERINTO ALEATORIO ADAPTADO AL FORMATO DEL VIDEO (16:9 / 9:16 / 1:1)
   if (isLoading && job) {
     return (
       <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4">
-        <div className="w-full max-w-xs rounded-3xl border border-zinc-800/90 bg-zinc-950/95 p-5 shadow-2xl flex flex-col items-center relative">
+        <div
+          className={`rounded-3xl border border-zinc-800/90 bg-zinc-950/95 p-6 shadow-[0_0_60px_rgba(0,0,0,0.9)] flex flex-col items-center relative ${
+            aspectRatio === "16:9" ? "w-full max-w-md" : "w-full max-w-xs"
+          }`}
+        >
           <button
             onClick={onClose}
-            className="absolute top-3.5 right-3.5 p-1.5 rounded-full text-zinc-500 hover:text-zinc-200 hover:bg-zinc-900 transition cursor-pointer"
+            className="absolute top-3.5 right-3.5 p-1.5 rounded-full text-zinc-500 hover:text-zinc-200 hover:bg-zinc-900 transition cursor-pointer z-10"
             title="Cerrar"
           >
             <X className="w-4 h-4" />
           </button>
 
-          <PhoneContourLoader progress={job.progress} />
+          <MazeContourLoader
+            progress={job.progress}
+            aspectRatio={aspectRatio}
+            seed={mazeSeed}
+          />
         </div>
       </div>
     );
@@ -304,7 +575,7 @@ export function RenderModal({
     );
   }
 
-  // VENTANA DE CONFIGURACIÓN MINIMALISTA (SIN TEXTOS LARGOS)
+  // VENTANA DE CONFIGURACIÓN MINIMALISTA
   return (
     <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
       <div className="w-full max-w-sm rounded-3xl border border-zinc-800 bg-zinc-950 p-5 space-y-4 shadow-2xl">

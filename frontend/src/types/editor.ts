@@ -328,6 +328,11 @@ export interface RenderedFileItem {
   mimeType: string;
   size: number;
   modifiedTime?: string;
+  duration?: number | null;
+  width?: number | null;
+  height?: number | null;
+  resolution?: string | null;
+  hasThumbnail?: boolean;
 }
 
 export interface ConnectionSettings {
