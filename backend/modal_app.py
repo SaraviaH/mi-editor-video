@@ -713,7 +713,10 @@ def web_api():
         thumb_path = renders_dir / f"{file_id}.jpg"
 
         if not thumb_path.exists():
-            proxy_volume.reload()
+            try:
+                proxy_volume.reload()
+            except Exception:
+                pass
 
         if thumb_path.exists():
             return Response(
