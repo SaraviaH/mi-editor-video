@@ -20,7 +20,7 @@ import modal
 APP_NAME = "mi-editor-video"
 SECRET_NAME = "mi-editor-secrets"
 WORKER_GPU = os.environ.get("MODAL_GPU") or None
-RENDER_GPU = os.environ.get("MODAL_RENDER_GPU", "L4") or "L4"
+RENDER_GPU = os.environ.get("MODAL_RENDER_GPU") or None
 
 app = modal.App(APP_NAME)
 proxy_volume = modal.Volume.from_name("mi-editor-proxies", create_if_missing=True)
@@ -127,7 +127,7 @@ def generate_proxy_task(job_id: str, source_file_id: str, source_name: str) -> N
 @app.function(
     image=worker_image,
     gpu=RENDER_GPU,
-    cpu=8.0,
+    cpu=16.0,
     memory=16384,
     timeout=1800,
     secrets=[app_secret],
